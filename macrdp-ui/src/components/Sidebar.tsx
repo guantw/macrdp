@@ -53,7 +53,10 @@ function Sidebar() {
     path === "/" ? location.pathname === "/" : location.pathname.startsWith(path);
 
   return (
-    <aside className="flex h-full w-[180px] flex-shrink-0 flex-col border-r border-border bg-sidebar">
+    <aside
+      className="flex h-full w-[180px] flex-shrink-0 flex-col border-r border-border bg-sidebar"
+      onContextMenu={(event) => event.preventDefault()}
+    >
       {/* Titlebar drag region */}
       <div
         className="h-7 flex-shrink-0"
