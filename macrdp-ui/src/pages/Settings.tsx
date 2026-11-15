@@ -30,12 +30,41 @@ const categories = [
 type CategoryId = (typeof categories)[number]["id"];
 
 const selectItems = {
+  encoder: [
+    { value: "auto", label: "自动选择" },
+    { value: "software", label: "软件编码" },
+    { value: "hardware", label: "硬件加速" },
+  ],
+  bitrate: [2, 4, 8, 16, 32].map((value) => ({ value: String(value), label: `${value} Mbps` })),
+  frameRate: [30, 60, 120].map((value) => ({ value: String(value), label: `${value} 帧/秒` })),
+  chroma: [
+    { value: "avc420", label: "标准色彩（4:2:0）" },
+    { value: "avc444", label: "完整色彩（4:4:4）" },
+  ],
   disconnect: [
     { value: "none", label: "保持现状" },
     { value: "restore", label: "恢复连接前状态" },
     { value: "sleep_display", label: "仅关闭显示器" },
     { value: "lock", label: "仅锁定屏幕" },
     { value: "lock_and_sleep_display", label: "锁定并关闭显示器" },
+  ],
+  resolution: [
+    { value: "auto", label: "自动跟随屏幕" },
+    ...["7680x4320", "5120x2880", "3840x2160", "2560x1600", "2560x1440", "2048x1536",
+      "1920x1440", "1920x1200", "1920x1080", "1680x1050", "1600x1200", "1600x1024",
+      "1600x900", "1440x1080", "1366x768"].map((value) => ({ value, label: value.replace("x", " × ") })),
+  ],
+  logLevel: [
+    { value: "trace", label: "详细" },
+    { value: "debug", label: "调试" },
+    { value: "info", label: "信息" },
+    { value: "warn", label: "警告" },
+    { value: "error", label: "错误" },
+  ],
+  theme: [
+    { value: "system", label: "跟随系统" },
+    { value: "light", label: "浅色" },
+    { value: "dark", label: "深色" },
   ],
 };
 
@@ -126,64 +155,70 @@ function Settings() {
           <CategorySection title="RDP 服务">
             <SettingRow label="编码器">
               <Select
+                items={selectItems.encoder}
                 value={config.encoder}
                 onValueChange={(v) => updateConfig("encoder", v)}
               >
-                <SelectTrigger className="h-7 w-[120px] text-xs">
+                <SelectTrigger className="h-7 w-[120px] text-xs" aria-label="编码器">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="software">软件编码</SelectItem>
-                  <SelectItem value="hardware">硬件加速</SelectItem>
+                  {selectItems.encoder.map((item) => (
+                    <SelectItem key={item.value} value={item.value}>{item.label}</SelectItem>
+                  ))}
                 </SelectContent>
               </Select>
             </SettingRow>
 
             <SettingRow label="比特率">
               <Select
+                items={selectItems.bitrate}
+                itemToStringLabel={(value) => `${value} Mbps`}
                 value={String(config.bitrate_mbps)}
                 onValueChange={(v) => updateConfig("bitrate_mbps", Number(v))}
               >
-                <SelectTrigger className="h-7 w-[120px] text-xs">
+                <SelectTrigger className="h-7 w-[120px] text-xs" aria-label="比特率">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="2">2 Mbps</SelectItem>
-                  <SelectItem value="4">4 Mbps</SelectItem>
-                  <SelectItem value="8">8 Mbps</SelectItem>
-                  <SelectItem value="16">16 Mbps</SelectItem>
-                  <SelectItem value="32">32 Mbps</SelectItem>
+                  {selectItems.bitrate.map((item) => (
+                    <SelectItem key={item.value} value={item.value}>{item.label}</SelectItem>
+                  ))}
                 </SelectContent>
               </Select>
             </SettingRow>
 
             <SettingRow label="帧率">
               <Select
+                items={selectItems.frameRate}
+                itemToStringLabel={(value) => `${value} 帧/秒`}
                 value={String(config.frame_rate)}
                 onValueChange={(v) => updateConfig("frame_rate", Number(v))}
               >
-                <SelectTrigger className="h-7 w-[120px] text-xs">
+                <SelectTrigger className="h-7 w-[120px] text-xs" aria-label="帧率">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="30">30 fps</SelectItem>
-                  <SelectItem value="60">60 fps</SelectItem>
-                  <SelectItem value="120">120 fps</SelectItem>
+                  {selectItems.frameRate.map((item) => (
+                    <SelectItem key={item.value} value={item.value}>{item.label}</SelectItem>
+                  ))}
                 </SelectContent>
               </Select>
             </SettingRow>
 
             <SettingRow label="色度模式">
               <Select
+                items={selectItems.chroma}
                 value={config.chroma_mode}
                 onValueChange={(v) => updateConfig("chroma_mode", v)}
               >
-                <SelectTrigger className="h-7 w-[120px] text-xs">
+                <SelectTrigger className="h-7 w-[180px] text-xs" aria-label="色度模式">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="avc420">avc420</SelectItem>
-                  <SelectItem value="avc444">avc444</SelectItem>
+                  {selectItems.chroma.map((item) => (
+                    <SelectItem key={item.value} value={item.value}>{item.label}</SelectItem>
+                  ))}
                 </SelectContent>
               </Select>
             </SettingRow>
@@ -192,7 +227,7 @@ function Settings() {
 
         {activeCategory === "network" && (
           <CategorySection title="网络">
-            <SettingRow label="端口" description="重启服务生效">
+            <SettingRow label="端口">
               <Input
                 type="number"
                 value={config.port}
@@ -201,7 +236,7 @@ function Settings() {
               />
             </SettingRow>
 
-            <SettingRow label="绑定地址" description="重启服务生效">
+            <SettingRow label="绑定地址">
               <Input
                 type="text"
                 value={config.bind_address}
@@ -216,7 +251,7 @@ function Settings() {
               />
             </SettingRow>
 
-            <SettingRow label="最大连接数" description="重启服务生效">
+            <SettingRow label="最大连接数">
               <Input
                 type="number"
                 value={config.max_connections}
@@ -227,7 +262,7 @@ function Settings() {
               />
             </SettingRow>
 
-            <SettingRow label="空闲超时 (秒)" description="重启服务生效">
+            <SettingRow label="空闲超时 (秒)">
               <Input
                 type="number"
                 value={config.idle_timeout_secs}
@@ -293,36 +328,24 @@ function Settings() {
           <CategorySection title="显示">
             <div className="bg-card rounded-[6px] px-3 py-2"><DisplaySelector /></div>
             <div className="bg-card rounded-[6px] px-3 py-2"><PrivacyScreenControl /></div>
-            <SettingRow label="分辨率" description="新连接生效，Auto 跟随屏幕">
+            <SettingRow label="分辨率">
               <Select
+                items={selectItems.resolution}
                 value={config.resolution || "auto"}
                 onValueChange={(v) => updateConfig("resolution", v)}
               >
-                <SelectTrigger className="h-7 w-[180px] text-xs">
+                <SelectTrigger className="h-7 w-[180px] text-xs" aria-label="分辨率">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="auto">Auto</SelectItem>
-                  <SelectItem value="7680x4320">7680 × 4320</SelectItem>
-                  <SelectItem value="5120x2880">5120 × 2880</SelectItem>
-                  <SelectItem value="3840x2160">3840 × 2160</SelectItem>
-                  <SelectItem value="2560x1600">2560 × 1600</SelectItem>
-                  <SelectItem value="2560x1440">2560 × 1440</SelectItem>
-                  <SelectItem value="2048x1536">2048 × 1536</SelectItem>
-                  <SelectItem value="1920x1440">1920 × 1440</SelectItem>
-                  <SelectItem value="1920x1200">1920 × 1200</SelectItem>
-                  <SelectItem value="1920x1080">1920 × 1080</SelectItem>
-                  <SelectItem value="1680x1050">1680 × 1050</SelectItem>
-                  <SelectItem value="1600x1200">1600 × 1200</SelectItem>
-                  <SelectItem value="1600x1024">1600 × 1024</SelectItem>
-                  <SelectItem value="1600x900">1600 × 900</SelectItem>
-                  <SelectItem value="1440x1080">1440 × 1080</SelectItem>
-                  <SelectItem value="1366x768">1366 × 768</SelectItem>
+                  {selectItems.resolution.map((item) => (
+                    <SelectItem key={item.value} value={item.value}>{item.label}</SelectItem>
+                  ))}
                 </SelectContent>
               </Select>
             </SettingRow>
 
-            <SettingRow label="显示光标" description="在采集画面中渲染系统光标">
+            <SettingRow label="显示光标">
               <Switch
                 checked={config.show_cursor}
                 onCheckedChange={(checked) => updateConfig("show_cursor", checked)}
@@ -343,23 +366,22 @@ function Settings() {
           <CategorySection title="通用">
             <SettingRow label="日志级别">
               <Select
+                items={selectItems.logLevel}
                 value={config.log_level}
                 onValueChange={(v) => updateConfig("log_level", v)}
               >
-                <SelectTrigger className="h-7 w-[120px] text-xs">
+                <SelectTrigger className="h-7 w-[120px] text-xs" aria-label="日志级别">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="trace">trace</SelectItem>
-                  <SelectItem value="debug">debug</SelectItem>
-                  <SelectItem value="info">info</SelectItem>
-                  <SelectItem value="warn">warn</SelectItem>
-                  <SelectItem value="error">error</SelectItem>
+                  {selectItems.logLevel.map((item) => (
+                    <SelectItem key={item.value} value={item.value}>{item.label}</SelectItem>
+                  ))}
                 </SelectContent>
               </Select>
             </SettingRow>
 
-            <SettingRow label="开机自启" description="登录时自动启动服务">
+            <SettingRow label="开机自启">
               <Switch
                 checked={config.autostart}
                 onCheckedChange={handleAutostart}
@@ -368,18 +390,19 @@ function Settings() {
 
             <SettingRow label="主题">
               <Select
+                items={selectItems.theme}
                 value={theme}
                 onValueChange={(v) => {
                   if (v) setTheme(v as "system" | "light" | "dark");
                 }}
               >
-                <SelectTrigger className="h-7 w-[120px] text-xs">
+                <SelectTrigger className="h-7 w-[120px] text-xs" aria-label="主题">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="system">跟随系统</SelectItem>
-                  <SelectItem value="light">浅色</SelectItem>
-                  <SelectItem value="dark">深色</SelectItem>
+                  {selectItems.theme.map((item) => (
+                    <SelectItem key={item.value} value={item.value}>{item.label}</SelectItem>
+                  ))}
                 </SelectContent>
               </Select>
             </SettingRow>
