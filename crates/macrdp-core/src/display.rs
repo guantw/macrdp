@@ -62,6 +62,7 @@ pub struct MacDisplay {
     session: Option<DisplaySession>,
     display_target: tokio::sync::watch::Receiver<DisplayTarget>,
     display_state: Arc<RwLock<crate::callbacks::DisplayState>>,
+    pub(crate) privacy_screen: Arc<crate::privacy::PrivacyScreen>,
 }
 
 impl MacDisplay {
@@ -108,6 +109,7 @@ impl MacDisplay {
             session: None,
             display_target,
             display_state,
+            privacy_screen: Arc::new(crate::privacy::PrivacyScreen::new(false)),
         }
     }
 }
@@ -158,9 +160,11 @@ impl RdpServerDisplay for MacDisplay {
 
     async fn connection_started(&mut self) {
         self.session = Some(DisplaySession::begin(*self.disconnect_action.lock().unwrap()));
+        self.privacy_screen.begin();
     }
 
     async fn connection_closed(&mut self) {
+        self.privacy_screen.close().await;
         if let Some(session) = self.session.as_mut() {
             session.finish().await;
         }
@@ -254,9 +258,13 @@ impl RdpServerDisplay for MacDisplay {
         let audio_tx = self.shared_audio_tx.as_ref()
             .and_then(|shared| shared.lock().unwrap().clone());
         let target = self.display_target.borrow_and_update().clone();
+        let excluded = self.privacy_screen.refresh().await?;
         let capturer = DesktopCapturer::new(
-            capture_config.clone(), &target, audio_tx, Arc::clone(&self.stop_requested), true,
-        ).await?;
+            capture_config.clone(), &target, audio_tx, Arc::clone(&self.stop_requested), true, &excluded,
+        ).await.map_err(|error| {
+            if !excluded.is_empty() { self.privacy_screen.failed(&error); }
+            error
+        })?;
         capture_config.pixel_format = capturer.pixel_format();
         *self.display_state.write().unwrap() = crate::callbacks::DisplayState {
             target: capturer.layout.target.clone(), applied_target: Some(capturer.layout.target.clone()),
@@ -312,6 +320,7 @@ impl RdpServerDisplay for MacDisplay {
             display_state: Arc::clone(&self.display_state),
             last_topology_check: Instant::now(),
             requested_target: target,
+            privacy_screen: Arc::clone(&self.privacy_screen),
         }))
     }
 }
@@ -445,6 +454,7 @@ struct MacDisplayUpdates {
     display_state: Arc<RwLock<crate::callbacks::DisplayState>>,
     last_topology_check: Instant,
     requested_target: DisplayTarget,
+    privacy_screen: Arc<crate::privacy::PrivacyScreen>,
 }
 
 /// How long to wait for the client to open and negotiate the GFX channel before falling
@@ -490,6 +500,11 @@ impl RdpServerDisplayUpdates for MacDisplayUpdates {
         // Never returns `Ok(None)` — the server treats that as disconnect; a skipped frame
         // (`encode_and_send` → `None`) just loops for the next one.
         loop {
+            let excluded = self.privacy_screen.refresh().await?;
+            if excluded != self.capturer.excluded_window_ids() {
+                let capturer = self.new_capturer(self.capturer.layout.target.clone()).await?;
+                self.replace_capturer(capturer);
+            }
             self.refresh_displays().await;
             // A frame reached the client (live / idle IDR / flush) — the encoder is passing
             // frames again, so the flush backoff starts over for the next unsent frame.
@@ -545,6 +560,7 @@ impl RdpServerDisplayUpdates for MacDisplayUpdates {
             let event = if let Some(timeout) = idle_deadline {
                 let waited = tokio::select! {
                     biased;
+                    _ = self.privacy_screen.changed.notified() => continue,
                     _ = self.display_target.changed() => { self.display_target.mark_changed(); continue; },
                     _ = self.suppress_notify.notified(), if self.suppressed => continue,
                     p = cursor_changed => Err(p),
@@ -580,6 +596,7 @@ impl RdpServerDisplayUpdates for MacDisplayUpdates {
                 // A permit left over from the suppress edge just costs one spurious loop.
                 let waited = tokio::select! {
                     biased;
+                    _ = self.privacy_screen.changed.notified() => continue,
                     p = cursor_changed => Err(p),
                     _ = self.suppress_notify.notified(), if self.suppressed => continue,
                     r = cap.next_frame() => Ok(r),
@@ -746,9 +763,13 @@ impl MacDisplayUpdates {
     /// (1 fps while suppressed, else the adaptive `last_applied_fps`).
     async fn new_capturer(&mut self, target: DisplayTarget) -> Result<DesktopCapturer> {
         let audio_tx = self.shared_audio_tx.as_ref().and_then(|shared| shared.lock().unwrap().clone());
+        let excluded = self.privacy_screen.refresh().await?;
         let mut capturer = DesktopCapturer::new(
-            self.capture_config.clone(), &target, audio_tx, Arc::clone(&self.stop_requested), false,
-        ).await?;
+            self.capture_config.clone(), &target, audio_tx, Arc::clone(&self.stop_requested), false, &excluded,
+        ).await.map_err(|error| {
+            if !excluded.is_empty() { self.privacy_screen.failed(&error); }
+            error
+        })?;
         let fps = if self.suppressed { 1 } else { self.last_applied_fps };
         if fps != self.capture_config.frame_rate {
             if let Err(e) = set_fps_with_timeout(&mut capturer, fps).await {
@@ -839,6 +860,13 @@ impl MacDisplayUpdates {
     async fn cg_fallback_update(&mut self) -> Result<Option<DisplayUpdate>> {
         self.idle_frame_count = 0;
         loop {
+            // CoreGraphics cannot exclude individual windows. Never send the local
+            // cover or silently remove privacy when ScreenCaptureKit stops.
+            if self.privacy_screen.state().enabled {
+                let error = anyhow::anyhow!("ScreenCaptureKit stopped while privacy screen was enabled");
+                self.privacy_screen.failed(&error);
+                return Err(error);
+            }
             if self.last_sck_retry.is_none_or(|t| t.elapsed() >= SCK_RETRY_INTERVAL) {
                 tracing::warn!("SCStream stopped — switching to CoreGraphics fallback (lock screen?)");
                 self.last_sck_retry = Some(Instant::now());
@@ -852,6 +880,7 @@ impl MacDisplayUpdates {
             // Throttle to the configured fps on both the success and the failure path.
             tokio::time::sleep(Duration::from_micros(1_000_000 / self.capture_config.frame_rate.max(1) as u64)).await;
             self.refresh_displays().await;
+            if self.privacy_screen.state().enabled { continue; }
             if let Some(cg_frame) = self.capturer.capture_fallback() {
                 self.coord_mapper.update_displays(self.capturer.geometry());
                 if let Some(cursor) = &self.cursor { cursor.set_scale(self.coord_mapper.scale()); }
@@ -1545,6 +1574,100 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "briefly covers all local screens; requires an unlocked visible desktop and Screen Recording access"]
+    async fn privacy_switch_excludes_covers_and_disconnect_removes_them() {
+        use super::*;
+
+        async fn local_frame() -> macrdp_capture::CapturedFrame {
+            let mut capture = DesktopCapturer::new(CaptureConfig {
+                width: 640, height: 480, frame_rate: 5,
+                pixel_format: CapturePixelFormat::Bgra, show_cursor: false,
+            }, &DisplayTarget::All, None, Arc::new(tokio::sync::Notify::new()), false, &[]).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    if let Some(macrdp_capture::CaptureEvent::Frame(frame)) = capture.next_frame().await {
+                        return frame;
+                    }
+                }
+            }).await.expect("local capture did not produce a frame")
+        }
+
+        async fn remote_frame(updates: &mut dyn RdpServerDisplayUpdates) -> ironrdp_server::BitmapUpdate {
+            let update = tokio::time::timeout(Duration::from_secs(5), updates.next_update())
+                .await.unwrap().unwrap().unwrap();
+            let DisplayUpdate::Bitmap(bitmap) = update else { panic!("expected bitmap output") };
+            bitmap
+        }
+
+        assert!(macrdp_capture::check_screen_recording_permission());
+        let lit_pixels = |bytes: &[u8]| bytes.chunks_exact(4)
+            .filter(|p| p[..3].iter().any(|channel| *channel > 30)).count();
+        let baseline = local_frame().await;
+        assert!(lit_pixels(&baseline.data.as_bgra_bytes().unwrap()) > 100,
+            "This native test needs visible nonblack desktop content before covering");
+        let (_selection, updates) = tokio::sync::watch::channel(DisplayTarget::All);
+        let state = Arc::new(RwLock::new(crate::callbacks::DisplayState {
+            target: DisplayTarget::All, applied_target: None,
+            displays: macrdp_capture::list_displays().unwrap(), error: None,
+        }));
+        let mut display = MacDisplay::new(640, 480, true, 5, Quality::Balanced,
+            macrdp_encode::EncoderPreference::Software, false, false, false, None,
+            Arc::new(Mutex::new(GfxState::new(640, 480, false))),
+            MouseCoordMapper::new(1920, 1080, 640, 480), None, None,
+            Arc::new(AtomicU32::new(5)), Arc::new(tokio::sync::Notify::new()),
+            Arc::new(Mutex::new(DisconnectAction::None)), updates, state);
+        let privacy = Arc::clone(&display.privacy_screen);
+        privacy.set_enabled(true);
+        assert!(privacy.refresh().await.unwrap().is_empty(), "no cover before a connection");
+        privacy.set_enabled(false);
+        // Enter only the privacy lifetime: do not wake, lock, or sleep displays.
+        privacy.begin();
+        let mut frames = display.updates().await.unwrap();
+        assert!(lit_pixels(&remote_frame(frames.as_mut()).await.data) > 100);
+
+        privacy.set_enabled(true);
+        assert!(lit_pixels(&remote_frame(frames.as_mut()).await.data) > 100,
+            "remote capture must see behind the privacy covers");
+        assert!(privacy.state().active);
+        let covered = local_frame().await;
+        let covered_bytes = covered.data.as_bgra_bytes().unwrap();
+        let layout = macrdp_capture::DesktopLayout::new(macrdp_capture::list_displays().unwrap(),
+            &DisplayTarget::All, 640, 480).unwrap();
+        // Sample each display's content, as in the native window probe. macOS
+        // intentionally keeps its recording indicator above ordinary windows.
+        for area in layout.areas {
+            let x = (area.rect.x + area.rect.width / 2) as usize;
+            let y = (area.rect.y + area.rect.height / 2) as usize;
+            for row in y - 4..y + 4 {
+                let start = row * covered.stride + (x - 4) * 4;
+                assert_eq!(lit_pixels(&covered_bytes[start..start + 8 * 4]), 0,
+                    "display {} must be covered", area.display.id);
+            }
+        }
+        eprintln!("privacy on: local displays black, remote frame has desktop content");
+
+        privacy.set_enabled(false);
+        assert!(lit_pixels(&remote_frame(frames.as_mut()).await.data) > 100);
+        assert!(!privacy.state().active);
+        assert!(lit_pixels(&local_frame().await.data.as_bgra_bytes().unwrap()) > 100,
+            "turning the switch off must remove the covers");
+        eprintln!("privacy off: local desktop restored during the same connection");
+
+        privacy.set_enabled(true);
+        assert!(lit_pixels(&remote_frame(frames.as_mut()).await.data) > 100);
+        assert!(privacy.state().active);
+        // Match the server's actual teardown order: drop capture, then close the connection.
+        drop(frames);
+        display.connection_closed().await;
+        assert!(!privacy.state().active);
+        assert!(privacy.state().enabled, "keep the saved preference for the next connection");
+        assert!(privacy.refresh().await.unwrap().is_empty());
+        assert!(lit_pixels(&local_frame().await.data.as_bgra_bytes().unwrap()) > 100,
+            "disconnect must remove all cover windows");
+        eprintln!("disconnect: local desktop restored, preference retained");
+    }
+
+    #[tokio::test]
     async fn resolution_changes_apply_exact_size_and_restore_auto_for_reconnect() {
         use super::*;
 
@@ -1572,6 +1695,7 @@ mod tests {
             disconnect_action: Arc::new(Mutex::new(DisconnectAction::None)),
             session: None,
             display_target: tokio::sync::watch::channel(DisplayTarget::Primary).1,
+            privacy_screen: Arc::new(crate::privacy::PrivacyScreen::new(false)),
             display_state: Arc::new(RwLock::new(crate::callbacks::DisplayState {
                 target: DisplayTarget::Primary, applied_target: None, displays: vec![], error: None,
             })),

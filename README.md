@@ -105,6 +105,30 @@ GUI 设置独立保存在 `~/.macrdp/config-ui.toml`。
 
 选择按显示器 UUID 保存；显示器断开时回退主屏，重新接入后恢复。采集和鼠标使用同一屏幕布局，支持位于主屏左侧或上方的负坐标。切屏不改变 macOS 的扩展、镜像、分辨率或窗口位置。
 
+### 隐私屏
+
+设置页的“显示”和菜单栏弹窗提供“隐私屏”开关，默认关闭；CLI 配置为 `privacy_screen = true`。开启后，已认证的远程连接会遮黑本机全部屏幕，远端采集排除这些遮罩。连接中切换开关立即生效；关闭开关、断开连接、停止服务或退出应用都会撤掉遮罩。它不修改显示器配置，也不阻止本机键盘鼠标输入。
+
+遮罩使用独立、非激活的原生窗口，不抢占前台焦点。若遮罩进程异常退出或 ScreenCaptureKit 无法继续排除遮罩，该连接会结束并清理遮罩；隐私屏启用时不使用无法排除窗口的 CoreGraphics 备用采集。系统录屏状态提示仍然可见。系统锁屏、安全界面和屏幕录制授权提示不属于普通桌面遮罩的保证范围。
+
+`scripts/privacy-screen-probe.swift` 复用正式功能的窗口和启动代码。`--preflight` 只读检查权限、锁屏和屏幕唤醒状态；本机需已解锁且所有屏幕点亮。`--check-focus` 用透明窗口验证焦点。`--run` 显示标记、短暂遮黑并验证遮罩排除，最多 10 秒自动退出；已有远控可能看到测试窗口，运行前请安排好测试时机。
+
+```bash
+swiftc -parse-as-library crates/macrdp-core/native/PrivacyWindow.swift scripts/privacy-screen-probe.swift -o /tmp/privacy-screen-probe
+/tmp/privacy-screen-probe --preflight
+/tmp/privacy-screen-probe --check-focus
+# 仅在同意短暂遮挡后执行：
+/tmp/privacy-screen-probe --run
+```
+
+探针验证普通桌面的窗口排除和焦点；原生回归测试另覆盖开关、连接清理和辅助进程退出，同样会短暂遮挡屏幕：
+
+```bash
+cargo test -p macrdp-core --lib privacy -- --ignored --test-threads=1
+```
+
+系统锁屏、空间切换、全屏应用和显示器插拔仍需针对对应场景验收。
+
 ### 按键映射
 
 在主窗口的“按键映射”页添加、编辑或删除映射。点击“原按键”和“映射为”分别录入单键或组合键，也可通过“选择按键”搜索特殊键和设置修饰键。录入时松开按键完成，Esc 取消，Tab 离开；切换窗口或离开页面会停止录入。远程录入原按键时采集映射前的输入，不执行该按键。多条规则同时生效；保存后立即应用于当前连接，无需重启软件或重新连接，重启后仍会读取已保存的规则。

@@ -105,6 +105,30 @@ All displays are composed into one RDP canvas, preserving their relative positio
 
 Selections use stable display UUIDs. A disconnected selection falls back to the primary display and is restored when reconnected. Capture and mouse input share the same layout, including negative coordinates for displays left of or above the primary. Switching does not change macOS mirroring, display modes or window positions.
 
+### Privacy screen
+
+The Display settings and menu-bar popover include a Privacy screen switch, off by default. Set `privacy_screen = true` in CLI configuration. While an authenticated remote connection is active, native windows cover all local displays and are excluded from remote capture. The switch applies immediately. Turning it off, disconnecting, stopping the service, or quitting removes the covers. Display configuration and local keyboard/mouse input remain unchanged.
+
+The separate native helper uses nonactivating windows to preserve foreground focus. If the helper exits unexpectedly or ScreenCaptureKit cannot maintain exclusion, the connection ends and the covers are removed. Privacy mode does not use the CoreGraphics fallback, which cannot exclude individual windows. System recording indicators remain visible. System lock screens, secure interfaces, and screen-recording authorization prompts are outside the ordinary-desktop coverage guarantee.
+
+`scripts/privacy-screen-probe.swift` shares the production window and launch code. `--preflight` reads permission, lock, and display-wake state; the session must be unlocked and all displays awake. `--check-focus` checks focus with transparent windows. `--run` shows markers, briefly covers the displays, and verifies exclusion, exiting within 10 seconds. Existing remote-control sessions can see these test windows, so choose a suitable test window.
+
+```bash
+swiftc -parse-as-library crates/macrdp-core/native/PrivacyWindow.swift scripts/privacy-screen-probe.swift -o /tmp/privacy-screen-probe
+/tmp/privacy-screen-probe --preflight
+/tmp/privacy-screen-probe --check-focus
+# Only after agreeing to a brief local-screen cover:
+/tmp/privacy-screen-probe --run
+```
+
+The probe checks ordinary-desktop exclusion and focus. Native regression tests also briefly cover the displays to check the switch, connection cleanup, and helper exit:
+
+```bash
+cargo test -p macrdp-core --lib privacy -- --ignored --test-threads=1
+```
+
+Lock screens, Spaces, fullscreen apps, and display hotplug still require scenario-specific acceptance.
+
 ### Keyboard mappings
 
 Add, edit, or delete mappings on the main window's Key Mapping page. Click either side to record a key or chord, or use the searchable picker for special keys and modifiers. Release a key to finish, press Escape to cancel, or Tab to leave; switching windows or leaving the page stops recording. Remote source recording captures input before mapping and does not inject it. Saving applies to the current connection without restarting or reconnecting, and saved rules are restored when the app restarts.

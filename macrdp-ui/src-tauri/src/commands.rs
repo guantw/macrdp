@@ -158,6 +158,16 @@ pub async fn get_config(
 }
 
 #[tauri::command]
+pub async fn get_privacy_screen_state(state: State<'_, Arc<AppState>>) -> Result<macrdp_core::PrivacyScreenState, String> {
+    if let Some(handle) = state.server_handle.lock().await.as_ref() {
+        if handle.status().running { return Ok(handle.privacy_screen_state()); }
+    }
+    Ok(macrdp_core::PrivacyScreenState {
+        enabled: state.ui_config.lock().await.privacy_screen, active: false, error: None,
+    })
+}
+
+#[tauri::command]
 pub async fn get_display_state(state: State<'_, Arc<AppState>>) -> Result<macrdp_core::DisplayState, String> {
     if let Some(handle) = state.server_handle.lock().await.as_ref() {
         if handle.status().running { return Ok(handle.display_state()); }
@@ -213,6 +223,7 @@ pub async fn set_config(
         if let Some(handle) = guard.as_ref() {
             let config = state.ui_config.lock().await;
             match key.as_str() {
+                "privacy_screen" => handle.update_config(macrdp_core::ConfigUpdate::PrivacyScreen(config.privacy_screen)),
                 "display_target" => handle.update_config(macrdp_core::ConfigUpdate::DisplayTarget(config.display_target.clone())),
                 "frame_rate" => handle.update_config(macrdp_core::ConfigUpdate::FrameRate(config.frame_rate)),
                 "bitrate_mbps" => handle.update_config(macrdp_core::ConfigUpdate::BitrateKbps(config.bitrate_mbps * 1000)),

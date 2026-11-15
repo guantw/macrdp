@@ -93,6 +93,13 @@ pub struct DisplayState {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct PrivacyScreenState {
+    pub enabled: bool,
+    pub active: bool,
+    pub error: Option<String>,
+}
+
 /// Hot-updatable configuration
 #[derive(Debug, Clone)]
 pub enum ConfigUpdate {
@@ -105,6 +112,7 @@ pub enum ConfigUpdate {
     ChromaMode(String),
     DisconnectAction(crate::config::DisconnectAction),
     DisplayTarget(macrdp_capture::DisplayTarget),
+    PrivacyScreen(bool),
     Credentials { username: String, password: String },
 }
 

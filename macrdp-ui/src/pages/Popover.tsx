@@ -19,6 +19,7 @@ import { formatBytes, formatDuration } from "../lib/format";
 import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
 import { DisplaySelector } from "../components/DisplaySelector";
+import { PrivacyScreenControl } from "../components/PrivacyScreenControl";
 
 const statusDotColor: Record<string, string> = {
   running: "bg-green",
@@ -170,6 +171,7 @@ function Popover() {
         </dl>
 
         <DisplaySelector />
+        <PrivacyScreenControl />
 
         {/* Connection list */}
         <div>

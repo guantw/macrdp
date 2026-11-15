@@ -9,6 +9,7 @@ mod display_power;
 pub mod handler;
 pub mod log_bridge;
 pub mod permissions;
+mod privacy;
 pub mod perf_stats;
 pub mod server;
 pub mod tls;

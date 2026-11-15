@@ -28,6 +28,7 @@ pub struct UiConfig {
     #[serde(alias = "hidpi_scale")]
     pub resolution: String,
     pub display_target: macrdp_core::DisplayTarget,
+    pub privacy_screen: bool,
     pub show_cursor: bool,
 
     // ── Application ─────────────────────────────────────────
@@ -53,6 +54,7 @@ impl Default for UiConfig {
             password: String::new(),
             resolution: "auto".to_string(),
             display_target: macrdp_core::DisplayTarget::Primary,
+            privacy_screen: false,
             show_cursor: false,
             log_level: "warn".to_string(),
             theme: "system".to_string(),
@@ -113,6 +115,9 @@ impl UiConfig {
         value: &serde_json::Value,
     ) -> Result<bool, String> {
         match key {
+            "privacy_screen" => {
+                self.privacy_screen = value.as_bool().ok_or("privacy_screen must be a boolean")?;
+            }
             "display_target" => {
                 self.display_target = serde_json::from_value(value.clone())
                     .map_err(|error| format!("Invalid display target: {error}"))?;
@@ -234,6 +239,7 @@ impl UiConfig {
             width: 0,  // auto-detect
             height: 0, // auto-detect
             display_target: self.display_target.clone(),
+            privacy_screen: self.privacy_screen,
             username: Some(self.username.clone()),
             password: if self.password.is_empty() {
                 None
@@ -272,10 +278,14 @@ mod tests {
         std::fs::write(&path, "port = 13389\n").unwrap();
         let mut config = UiConfig::load_from(&path).unwrap();
         assert_eq!(config.display_target, macrdp_core::DisplayTarget::Primary);
+        assert!(!config.privacy_screen);
+        assert!(!config.set_field("privacy_screen", &json!(true)).unwrap());
         for value in [json!({"mode": "all"}), json!({"mode": "display", "uuid": "selected-display"})] {
             assert!(!config.set_field("display_target", &value).unwrap());
             config.save_to(&path).unwrap();
             let restored = UiConfig::load_from(&path).unwrap();
+            assert!(restored.privacy_screen);
+            assert!(restored.to_server_config().privacy_screen);
             assert_eq!(restored.display_target, config.display_target);
             assert_eq!(restored.to_server_config().display_target, config.display_target);
         }

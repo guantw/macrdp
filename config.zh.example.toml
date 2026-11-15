@@ -34,6 +34,9 @@ display_target = { mode = "primary" }
 # display_target = { mode = "all" }
 # display_target = { mode = "display", uuid = "DISPLAY-UUID" }
 
+# 连接时遮黑本机全部屏幕；断开连接后自动撤掉遮罩。
+privacy_screen = false
+
 # 目标帧率
 # 默认值: 60
 # 可选值: 30, 60, 120

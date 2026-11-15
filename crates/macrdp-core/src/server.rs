@@ -85,6 +85,7 @@ pub struct ServerHandle {
     keyboard_recording: Arc<Mutex<Option<u32>>>,
     display_target: tokio::sync::watch::Sender<macrdp_capture::DisplayTarget>,
     display_state: Arc<RwLock<DisplayState>>,
+    privacy_screen: Arc<crate::privacy::PrivacyScreen>,
 }
 
 impl ServerHandle {
@@ -143,6 +144,10 @@ impl ServerHandle {
 
     pub fn set_keyboard_recording(&self, session: Option<u32>) {
         *self.keyboard_recording.lock().unwrap() = session;
+    }
+
+    pub fn privacy_screen_state(&self) -> crate::callbacks::PrivacyScreenState {
+        self.privacy_screen.state()
     }
 
     pub fn display_state(&self) -> DisplayState {
@@ -212,6 +217,7 @@ struct ServerThreadArgs {
     keyboard_recording: Arc<Mutex<Option<u32>>>,
     display_target: tokio::sync::watch::Sender<macrdp_capture::DisplayTarget>,
     display_state: Arc<RwLock<DisplayState>>,
+    privacy_screen: Arc<crate::privacy::PrivacyScreen>,
     perf_stats: Option<SharedPerfStats>,
     /// Hot-updatable capture frame rate (read by MacDisplay on each new connection).
     hot_fps: Arc<AtomicU32>,
@@ -365,6 +371,7 @@ async fn start_server_inner(
     let display_state = Arc::new(RwLock::new(DisplayState {
         target: layout.target, applied_target: None, displays: layout.available, error: None,
     }));
+    let privacy_screen = Arc::new(crate::privacy::PrivacyScreen::new(config.privacy_screen));
     let stopped = Arc::new(AtomicBool::new(false));
 
     // Pack everything the server thread needs
@@ -387,6 +394,7 @@ async fn start_server_inner(
         keyboard_recording: Arc::clone(&keyboard_recording),
         display_target: display_target.clone(),
         display_state: Arc::clone(&display_state),
+        privacy_screen: Arc::clone(&privacy_screen),
         perf_stats,
         hot_fps: Arc::clone(&hot_fps),
     };
@@ -471,6 +479,7 @@ async fn start_server_inner(
         keyboard_recording,
         display_target,
         display_state,
+        privacy_screen,
     });
 
     Ok(handle)
@@ -563,7 +572,7 @@ fn run_server_thread(args: ServerThreadArgs) -> bool {
         let show_cursor = args.config.show_cursor.unwrap_or(true);
         let cursor_pdu = show_cursor && args.config.cursor_mode.as_deref() != Some("embedded");
         let disconnect_action = Arc::new(Mutex::new(args.config.disconnect_action));
-        let display = MacDisplay::new(
+        let mut display = MacDisplay::new(
             args.width,
             args.height,
             fixed_resolution,
@@ -584,6 +593,8 @@ fn run_server_thread(args: ServerThreadArgs) -> bool {
             args.display_target.subscribe(),
             Arc::clone(&args.display_state),
         );
+
+        display.privacy_screen = Arc::clone(&args.privacy_screen);
 
         // Build RDP server (this is the !Send type)
         let mut server = RdpServer::builder()
@@ -678,6 +689,9 @@ fn run_server_thread(args: ServerThreadArgs) -> bool {
                     ConfigUpdate::DisconnectAction(action) => {
                         tracing::info!(?action, "Hot-update: disconnect_action (next connection)");
                         *disconnect_action.lock().unwrap() = action;
+                    }
+                    ConfigUpdate::PrivacyScreen(enabled) => {
+                        args.privacy_screen.set_enabled(enabled);
                     }
                     ConfigUpdate::DisplayTarget(target) => {
                         args.display_target.send_replace(target);

@@ -728,7 +728,7 @@ impl ScreenCapturer {
         stop_requested: Arc<Notify>,
     ) -> Result<Self> {
         let display = query_display(None).await?.context("No display found")?;
-        Self::for_display(config, audio_tx, stop_requested, display).await
+        Self::for_display(config, audio_tx, stop_requested, display, &[]).await
     }
 
     /// Initial connection after the authenticated session requests display wake.
@@ -740,7 +740,7 @@ impl ScreenCapturer {
         stop_requested: Arc<Notify>,
     ) -> Result<Self> {
         let display = wait_for_display(|| query_display(None), std::time::Duration::from_secs(5)).await?;
-        Self::for_display(config, audio_tx, stop_requested, display).await
+        Self::for_display(config, audio_tx, stop_requested, display, &[]).await
     }
 
     async fn for_display(
@@ -748,6 +748,7 @@ impl ScreenCapturer {
         audio_tx: Option<mpsc::Sender<AudioFrame>>,
         stop_requested: Arc<Notify>,
         display: SCDisplay,
+        excluded_window_ids: &[u32],
     ) -> Result<Self> {
 
         let actual_width = if config.width == 0 {
@@ -761,9 +762,19 @@ impl ScreenCapturer {
             config.height
         };
 
+        let excluded_windows = if excluded_window_ids.is_empty() {
+            Vec::new()
+        } else {
+            let content = tokio::task::spawn_blocking(shareable_content).await??;
+            let windows = content.windows().into_iter()
+                .filter(|window| excluded_window_ids.contains(&window.window_id()))
+                .collect::<Vec<_>>();
+            anyhow::ensure!(windows.len() == excluded_window_ids.len(), "Privacy windows are not available for capture exclusion");
+            windows
+        };
         let filter = SCContentFilter::create()
             .with_display(&display)
-            .with_excluding_windows(&[])
+            .with_excluding_windows(&excluded_windows.iter().collect::<Vec<_>>())
             .build();
 
         let frame_interval = CMTime::new(1, config.frame_rate as i32);

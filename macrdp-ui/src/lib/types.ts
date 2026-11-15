@@ -67,6 +67,7 @@ export interface UiConfig {
   password: string;
   resolution: string;
   display_target: DisplayTarget;
+  privacy_screen: boolean;
   show_cursor: boolean;
   log_level: string;
   theme: string;
@@ -124,3 +125,9 @@ export interface RecordedKey {
 
 /** @deprecated Use UiConfig instead */
 export type ServerConfig = UiConfig;
+
+export interface PrivacyScreenState {
+  enabled: boolean;
+  active: boolean;
+  error: string | null;
+}

@@ -64,6 +64,7 @@ pub struct ServerConfig {
     /// Resolution height (0 = auto-detect from display)
     pub height: u32,
     pub display_target: macrdp_capture::DisplayTarget,
+    pub privacy_screen: bool,
     pub username: Option<String>,
     pub password: Option<String>,
     pub cert_path: Option<PathBuf>,
@@ -114,6 +115,7 @@ impl Default for ServerConfig {
             width: 0,
             height: 0,
             display_target: macrdp_capture::DisplayTarget::Primary,
+            privacy_screen: false,
             username: None,
             password: None,
             cert_path: None,
@@ -242,6 +244,10 @@ mod tests {
         assert_eq!(config.username.as_deref(), Some("admin"));
         assert_eq!(config.password.as_deref(), Some("secret"));
         assert_eq!(config.disconnect_action, DisconnectAction::None);
+        assert!(!config.privacy_screen);
+        let enabled: ServerConfig = toml::from_str(&format!("{toml_str}\nprivacy_screen = true")).unwrap();
+        assert!(enabled.privacy_screen);
+        assert!(toml::from_str::<ServerConfig>(&toml::to_string(&enabled).unwrap()).unwrap().privacy_screen);
         let configured: ServerConfig = toml::from_str(&format!(
             "{toml_str}\ndisconnect_action = 'lock_and_sleep_display'"
         )).unwrap();

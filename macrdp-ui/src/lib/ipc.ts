@@ -10,6 +10,7 @@ import type {
   UiConfig,
   KeyOption,
   DisplayState,
+  PrivacyScreenState,
 } from "./types";
 
 export const api = {
@@ -20,6 +21,7 @@ export const api = {
   getConnections: () => invoke<Connection[]>("get_connections"),
   getPermissions: () => invoke<PermissionStatus>("get_permissions"),
   getConfig: () => invoke<UiConfig>("get_config"),
+  getPrivacyScreenState: () => invoke<PrivacyScreenState>("get_privacy_screen_state"),
   getDisplayState: () => invoke<DisplayState>("get_display_state"),
   getKeyboardKeys: () => invoke<KeyOption[]>("get_keyboard_keys"),
   setKeyboardRecording: (session: number | null) => invoke<void>("set_keyboard_recording", { session }),

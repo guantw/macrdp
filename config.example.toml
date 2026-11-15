@@ -34,6 +34,9 @@ display_target = { mode = "primary" }
 # display_target = { mode = "all" }
 # display_target = { mode = "display", uuid = "DISPLAY-UUID" }
 
+# Black out all local displays during a remote connection; automatically removed on disconnect.
+privacy_screen = false
+
 # Target frame rate
 # Default: 60
 # Options: 30, 60, 120

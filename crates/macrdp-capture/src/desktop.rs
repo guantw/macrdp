@@ -135,12 +135,13 @@ pub struct DesktopCapturer {
     frames: Vec<Option<CapturedFrame>>,
     geometry: Vec<DisplayGeometry>,
     config: CaptureConfig,
+    excluded_window_ids: Vec<u32>,
     next_composite_at: tokio::time::Instant,
 }
 
 impl DesktopCapturer {
     pub async fn new(config: CaptureConfig, target: &DisplayTarget, audio_tx: Option<mpsc::Sender<AudioFrame>>,
-        stop_requested: Arc<Notify>, wait_for_wake: bool) -> Result<Self> {
+        stop_requested: Arc<Notify>, wait_for_wake: bool, excluded_window_ids: &[u32]) -> Result<Self> {
         let layout = DesktopLayout::new(list_displays()?, target, config.width, config.height)?;
         let mut streams = Vec::new();
         let mut audio_tx = audio_tx;
@@ -155,14 +156,15 @@ impl DesktopCapturer {
             tile_config.width = area.rect.width;
             tile_config.height = area.rect.height;
             if layout.areas.len() > 1 { tile_config.pixel_format = CapturePixelFormat::Bgra; }
-            streams.push(ScreenCapturer::for_display(tile_config, audio_tx.take(), Arc::clone(&stop_requested), display).await?);
+            streams.push(ScreenCapturer::for_display(tile_config, audio_tx.take(), Arc::clone(&stop_requested), display, excluded_window_ids).await?);
         }
         let frames = (0..streams.len()).map(|_| None).collect();
         Ok(Self { layout, streams, frames, geometry: Vec::new(), config,
-            next_composite_at: tokio::time::Instant::now() })
+            excluded_window_ids: excluded_window_ids.to_vec(), next_composite_at: tokio::time::Instant::now() })
     }
 
     pub fn geometry(&self) -> &[DisplayGeometry] { &self.geometry }
+    pub fn excluded_window_ids(&self) -> &[u32] { &self.excluded_window_ids }
     pub fn is_composite(&self) -> bool { self.streams.len() > 1 }
     pub fn pixel_format(&self) -> CapturePixelFormat {
         if self.is_composite() { CapturePixelFormat::Bgra } else { self.config.pixel_format }
@@ -283,7 +285,7 @@ mod tests {
         for target in targets {
             let config = CaptureConfig { width: 640, height: 480, frame_rate: 5,
                 pixel_format: CapturePixelFormat::Nv12Full, show_cursor: false };
-            let mut capture = DesktopCapturer::new(config, &target, None, Arc::new(Notify::new()), false).await.unwrap();
+            let mut capture = DesktopCapturer::new(config, &target, None, Arc::new(Notify::new()), false, &[]).await.unwrap();
             let frame = tokio::time::timeout(std::time::Duration::from_secs(10), async {
                 loop {
                     if let CaptureEvent::Frame(frame) = capture.next_frame().await.expect("capture stopped") { break frame; }
@@ -337,7 +339,7 @@ mod tests {
         let layout = DesktopLayout::new(available, &DisplayTarget::All, 4, 2).unwrap();
         let mut cap = DesktopCapturer { layout, streams: vec![], frames: vec![None, None], geometry: vec![],
             config: CaptureConfig { width: 4, height: 2, frame_rate: 30, pixel_format: CapturePixelFormat::Bgra, show_cursor: false },
-            next_composite_at: tokio::time::Instant::now() };
+            excluded_window_ids: Vec::new(), next_composite_at: tokio::time::Instant::now() };
         let frame = |height, value| CapturedFrame { width: 2, height, stride: 12, timestamp_us: 1,
             data: FrameData::Raw(vec![value; 12 * height as usize].into()), dirty_rects: vec![] };
         cap.record(0, frame(2, 10), true);
