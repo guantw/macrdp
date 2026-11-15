@@ -23,7 +23,6 @@ const categories = [
   { id: "network", label: "网络" },
   { id: "security", label: "安全" },
   { id: "display", label: "显示" },
-  { id: "audio", label: "音频" },
   { id: "general", label: "通用" },
 ] as const;
 
@@ -351,14 +350,6 @@ function Settings() {
                 onCheckedChange={(checked) => updateConfig("show_cursor", checked)}
               />
             </SettingRow>
-          </CategorySection>
-        )}
-
-        {activeCategory === "audio" && (
-          <CategorySection title="音频">
-            <div className="flex items-center justify-center py-10 text-xs text-text-muted">
-              音频配置尚未开放
-            </div>
           </CategorySection>
         )}
 
