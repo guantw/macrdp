@@ -3,6 +3,18 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+/// Action applied after an authenticated remote connection ends.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DisconnectAction {
+    #[default]
+    None,
+    Restore,
+    SleepDisplay,
+    Lock,
+    LockAndSleepDisplay,
+}
+
 /// Audio forwarding configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -56,6 +68,7 @@ pub struct ServerConfig {
     pub cert_path: Option<PathBuf>,
     pub key_path: Option<PathBuf>,
     pub idle_timeout_secs: u64,
+    pub disconnect_action: DisconnectAction,
     /// Log level: trace, debug, info, warn, error
     pub log_level: Option<String>,
     /// Video quality: low_latency, balanced, high_quality (default: high_quality)
@@ -104,6 +117,7 @@ impl Default for ServerConfig {
             cert_path: None,
             key_path: None,
             idle_timeout_secs: 1800,
+            disconnect_action: DisconnectAction::None,
             log_level: None,
             quality: None,
             encoder: None,
@@ -209,6 +223,7 @@ mod tests {
         assert_eq!(config.port, 3389);
         assert_eq!(config.frame_rate, 60);
         assert!(config.username.is_none());
+        assert_eq!(config.disconnect_action, DisconnectAction::None);
     }
 
     #[test]
@@ -224,5 +239,10 @@ mod tests {
         assert_eq!(config.frame_rate, 120);
         assert_eq!(config.username.as_deref(), Some("admin"));
         assert_eq!(config.password.as_deref(), Some("secret"));
+        assert_eq!(config.disconnect_action, DisconnectAction::None);
+        let configured: ServerConfig = toml::from_str(&format!(
+            "{toml_str}\ndisconnect_action = 'lock_and_sleep_display'"
+        )).unwrap();
+        assert_eq!(configured.disconnect_action, DisconnectAction::LockAndSleepDisplay);
     }
 }

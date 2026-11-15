@@ -209,6 +209,7 @@ pub async fn set_config(
                 "encoder" => handle.update_config(macrdp_core::ConfigUpdate::Encoder(config.encoder.clone())),
                 "chroma_mode" => handle.update_config(macrdp_core::ConfigUpdate::ChromaMode(config.chroma_mode.clone())),
                 "keyboard_mappings" => handle.update_keyboard_mappings(config.keyboard_mappings.clone()),
+                "disconnect_action" => handle.update_config(macrdp_core::ConfigUpdate::DisconnectAction(config.disconnect_action)),
                 "username" | "password" => handle.update_config(macrdp_core::ConfigUpdate::Credentials {
                     username: config.username.clone(),
                     password: config.password.clone(),

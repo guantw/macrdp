@@ -565,6 +565,7 @@ fn run_server_thread(args: ServerThreadArgs) -> bool {
         let bitrate_override = args.config.bitrate_mbps.map(|mbps| mbps * 1_000_000);
         let show_cursor = args.config.show_cursor.unwrap_or(true);
         let cursor_pdu = show_cursor && args.config.cursor_mode.as_deref() != Some("embedded");
+        let disconnect_action = Arc::new(Mutex::new(args.config.disconnect_action));
         let display = MacDisplay::new(
             args.width,
             args.height,
@@ -582,6 +583,7 @@ fn run_server_thread(args: ServerThreadArgs) -> bool {
             args.perf_stats,
             Arc::clone(&args.hot_fps),
             Arc::clone(&args.shutdown_notify),
+            Arc::clone(&disconnect_action),
         );
 
         // Build RDP server (this is the !Send type)
@@ -674,6 +676,10 @@ fn run_server_thread(args: ServerThreadArgs) -> bool {
                         tracing::info!(%mode, avc444, "Hot-update: chroma_mode (next connection)");
                         gfx_for_config.lock().unwrap().chroma_mode = Some(mode);
                     }
+                    ConfigUpdate::DisconnectAction(action) => {
+                        tracing::info!(?action, "Hot-update: disconnect_action (next connection)");
+                        *disconnect_action.lock().unwrap() = action;
+                    }
                     ConfigUpdate::Credentials { username, password } => {
                         tracing::info!(%username, "Hot-update: credentials");
                         let _ = ev_sender.send(ironrdp_server::ServerEvent::SetCredentials(
@@ -702,7 +708,7 @@ fn run_server_thread(args: ServerThreadArgs) -> bool {
                 false
             }
         };
-        server.release_inputs().await;
+        server.finish_connection().await;
         shutdown_requested
     })
 }

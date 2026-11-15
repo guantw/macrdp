@@ -91,3 +91,8 @@ log_level = "info"
 # 空闲超时时间 (秒), 无输入操作后自动断开连接
 # 默认值: 1800 (30 分钟)
 idle_timeout_secs = 1800
+
+# 远控结束后: none (保持现状)、restore (恢复连接前状态)、sleep_display (仅关闭显示器)、
+# lock (仅锁屏)、lock_and_sleep_display (锁屏并关闭显示器)。
+# 恢复模式只恢复此前的锁屏/息屏状态，不自动解锁。息屏不修改系统电源设置。
+disconnect_action = "none"

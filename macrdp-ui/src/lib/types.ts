@@ -62,6 +62,7 @@ export interface UiConfig {
   bind_address: string;
   max_connections: number;
   idle_timeout_secs: number;
+  disconnect_action: "none" | "restore" | "sleep_display" | "lock" | "lock_and_sleep_display";
   username: string;
   password: string;
   resolution: string;

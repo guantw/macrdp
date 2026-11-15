@@ -95,6 +95,7 @@ pub enum ConfigUpdate {
     Resolution(String),
     Encoder(String),
     ChromaMode(String),
+    DisconnectAction(crate::config::DisconnectAction),
     Credentials { username: String, password: String },
 }
 

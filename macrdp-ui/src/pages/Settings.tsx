@@ -27,6 +27,16 @@ const categories = [
 
 type CategoryId = (typeof categories)[number]["id"];
 
+const selectItems = {
+  disconnect: [
+    { value: "none", label: "保持现状" },
+    { value: "restore", label: "恢复连接前状态" },
+    { value: "sleep_display", label: "仅关闭显示器" },
+    { value: "lock", label: "仅锁定屏幕" },
+    { value: "lock_and_sleep_display", label: "锁定并关闭显示器" },
+  ],
+};
+
 function Settings() {
   const [config, setConfig] = useState<UiConfig | null>(null);
   const [restartRequired, setRestartRequired] = useState(false);
@@ -256,6 +266,23 @@ function Settings() {
                 onBlur={(e) => updateConfig("password", e.target.value)}
                 className="h-7 w-[120px] text-xs"
               />
+            </SettingRow>
+
+            <SettingRow label="远控结束后">
+              <Select
+                items={selectItems.disconnect}
+                value={config.disconnect_action}
+                onValueChange={(v) => updateConfig("disconnect_action", v)}
+              >
+                <SelectTrigger className="h-7 w-[180px] text-xs" aria-label="远控结束后">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {selectItems.disconnect.map((item) => (
+                    <SelectItem key={item.value} value={item.value}>{item.label}</SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
             </SettingRow>
           </CategorySection>
         )}

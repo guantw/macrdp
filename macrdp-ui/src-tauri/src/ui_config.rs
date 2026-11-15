@@ -18,6 +18,7 @@ pub struct UiConfig {
     pub bind_address: String,
     pub max_connections: u32,
     pub idle_timeout_secs: u64,
+    pub disconnect_action: macrdp_core::DisconnectAction,
 
     // ── Auth ────────────────────────────────────────────────
     pub username: String,
@@ -46,6 +47,7 @@ impl Default for UiConfig {
             bind_address: "0.0.0.0".to_string(),
             max_connections: 3,
             idle_timeout_secs: 1800,
+            disconnect_action: macrdp_core::DisconnectAction::None,
             username: "macrdp".to_string(),
             password: String::new(),
             resolution: "auto".to_string(),
@@ -109,6 +111,10 @@ impl UiConfig {
         value: &serde_json::Value,
     ) -> Result<bool, String> {
         match key {
+            "disconnect_action" => {
+                self.disconnect_action = serde_json::from_value(value.clone())
+                    .map_err(|error| format!("Invalid disconnect action: {error}"))?;
+            }
             "keyboard_mappings" => {
                 self.keyboard_mappings = serde_json::from_value(value.clone())
                     .map_err(|error| format!("Invalid keyboard mappings: {error}"))?;
@@ -230,6 +236,7 @@ impl UiConfig {
             cert_path: None,
             key_path: None,
             idle_timeout_secs: self.idle_timeout_secs,
+            disconnect_action: self.disconnect_action,
             log_level: Some(self.log_level.clone()),
             quality: None,
             encoder: Some(self.encoder.clone()),
@@ -250,6 +257,33 @@ impl UiConfig {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn disconnect_action_defaults_and_survives_save_reload() {
+        use macrdp_core::DisconnectAction;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config-ui.toml");
+        std::fs::write(&path, "port = 13389\n").unwrap();
+        let mut config = UiConfig::load_from(&path).unwrap();
+        assert_eq!(config.disconnect_action, DisconnectAction::None);
+        for (value, action) in [
+            ("restore", DisconnectAction::Restore),
+            ("sleep_display", DisconnectAction::SleepDisplay),
+            ("lock", DisconnectAction::Lock),
+            ("lock_and_sleep_display", DisconnectAction::LockAndSleepDisplay),
+            ("none", DisconnectAction::None),
+        ] {
+            assert!(!config.set_field("disconnect_action", &json!(value)).unwrap());
+            config.save_to(&path).unwrap();
+            config = UiConfig::load_from(&path).unwrap();
+            assert_eq!(config.disconnect_action, action);
+            assert_eq!(config.to_server_config().disconnect_action, action);
+            assert_eq!(serde_json::to_value(&config).unwrap()["disconnect_action"], value);
+        }
+        assert!(config.set_field("disconnect_action", &json!("invalid")).is_err());
+        assert_eq!(config.disconnect_action, DisconnectAction::None);
+        assert_eq!(config.port, 13389);
+    }
 
     #[test]
     fn keyboard_mappings_survive_save_reload_edit_and_delete() {

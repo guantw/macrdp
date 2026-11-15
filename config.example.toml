@@ -92,3 +92,8 @@ log_level = "info"
 # Idle timeout in seconds (disconnect after no input)
 # Default: 1800 (30 minutes)
 idle_timeout_secs = 1800
+
+# After an authenticated connection ends: none, restore, sleep_display, lock,
+# or lock_and_sleep_display. Restore reapplies the pre-connection lock/sleep state;
+# it never unlocks the Mac. Display sleep does not change system power settings.
+disconnect_action = "none"

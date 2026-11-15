@@ -31,15 +31,35 @@ struct Observations {
     live_displays: AtomicUsize,
     keys: AtomicUsize,
     fail_next_display: AtomicBool,
+    sessions_started: AtomicUsize,
+    sessions_finished: AtomicUsize,
+    keys_held: AtomicBool,
 }
 
 struct TestDisplay {
     observations: Arc<Observations>,
     size: DesktopSize,
+    session_active: bool,
 }
 
 #[async_trait::async_trait]
 impl RdpServerDisplay for TestDisplay {
+    async fn connection_started(&mut self) {
+        assert!(!self.session_active);
+        self.session_active = true;
+        self.observations.sessions_started.fetch_add(1, Ordering::SeqCst);
+    }
+
+    async fn connection_closed(&mut self) {
+        if self.session_active {
+            // End actions must run after capture teardown and all key releases.
+            assert_eq!(self.observations.live_displays.load(Ordering::SeqCst), 0);
+            assert!(!self.observations.keys_held.load(Ordering::SeqCst));
+            self.session_active = false;
+            self.observations.sessions_finished.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
     async fn size(&mut self) -> DesktopSize {
         self.size
     }
@@ -116,9 +136,13 @@ impl RdpServerInputHandler for TestInput {
     fn keyboard(&mut self, event: KeyboardEvent) {
         if matches!(event, KeyboardEvent::Pressed { code: 0x1e, .. }) {
             self.0.keys.fetch_add(1, Ordering::SeqCst);
+            self.0.keys_held.store(true, Ordering::SeqCst);
         }
     }
     fn mouse(&mut self, _: MouseEvent) {}
+    fn release_all(&mut self) {
+        self.0.keys_held.store(false, Ordering::SeqCst);
+    }
 }
 
 struct NoExternalNetwork;
@@ -279,6 +303,7 @@ async fn authenticated_sessions_deliver_frames_and_input_and_survive_failed_reco
         .with_input_handler(TestInput(Arc::clone(&observations)))
         .with_display_handler(TestDisplay {
             observations: Arc::clone(&observations),
+            session_active: false,
             size: DesktopSize {
                 width: 64,
                 height: 48,
@@ -295,8 +320,10 @@ async fn authenticated_sessions_deliver_frames_and_input_and_survive_failed_reco
         domain: None,
     }));
     let events = server.event_sender().clone();
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
 
     let clients = async {
+        let mut cancel_tx = Some(cancel_tx);
         let (tx, rx) = tokio::sync::oneshot::channel();
         events.send(ServerEvent::GetLocalAddr(tx)).unwrap();
         let address = rx.await.unwrap().unwrap();
@@ -326,6 +353,7 @@ async fn authenticated_sessions_deliver_frames_and_input_and_survive_failed_reco
             ),
             (true, "viewer", "test-password", Expected::DisplayRejected),
             (true, "viewer", "test-password", Expected::Frame),
+            (true, "viewer", "test-password", Expected::Frame),
             (false, "viewer", "test-password", Expected::Frame),
             (
                 true,
@@ -344,6 +372,7 @@ async fn authenticated_sessions_deliver_frames_and_input_and_survive_failed_reco
                     1 => (None, (64, 48)),
                     2 => (Some("80x60"), (80, 60)),
                     3 => (Some("auto"), (64, 48)),
+                    4 => (None, (64, 48)),
                     _ => unreachable!(),
                 };
                 gfx_state.lock().unwrap().resolution = mode.map(str::to_owned);
@@ -403,6 +432,10 @@ async fn authenticated_sessions_deliver_frames_and_input_and_survive_failed_reco
                     observations.display_attempts.load(Ordering::SeqCst),
                     attempts_before
                 );
+                assert_eq!(
+                    observations.sessions_started.load(Ordering::SeqCst),
+                    observations.sessions_finished.load(Ordering::SeqCst),
+                );
             } else {
                 let result = result.unwrap_or_else(|error| {
                     panic!("valid credentials rejected (NLA={nla}): {error:?}")
@@ -444,23 +477,40 @@ async fn authenticated_sessions_deliver_frames_and_input_and_survive_failed_reco
                     while observations.keys.load(Ordering::SeqCst) == keys_before {
                         tokio::time::sleep(Duration::from_millis(1)).await;
                     }
+                    if successful_connections == 4 {
+                        // Match the core's stop-service path: cancel the server future
+                        // while a client is still connected, then finish its session.
+                        cancel_tx.take().unwrap().send(()).unwrap();
+                        while observations.sessions_finished.load(Ordering::SeqCst)
+                            != observations.sessions_started.load(Ordering::SeqCst)
+                        {
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                        }
+                    }
                 }
             }
             drop(framed);
-            while observations.live_displays.load(Ordering::SeqCst) != 0 {
+            while observations.sessions_finished.load(Ordering::SeqCst)
+                != observations.sessions_started.load(Ordering::SeqCst)
+            {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
         }
-        events
-            .send(ServerEvent::Quit("protocol test completed".into()))
-            .unwrap();
     };
     tokio::time::timeout(Duration::from_secs(60), async {
-        let (server_result, ()) = tokio::join!(server.run(), clients);
-        server_result.unwrap();
+        let serve = async {
+            tokio::select! {
+                result = server.run() => result.unwrap(),
+                _ = cancel_rx => {}
+            }
+            server.finish_connection().await;
+        };
+        tokio::join!(serve, clients);
     })
     .await
     .expect("RDP protocol test stalled");
-    assert_eq!(observations.keys.load(Ordering::SeqCst), 3);
+    assert_eq!(observations.keys.load(Ordering::SeqCst), 4);
     assert_eq!(observations.live_displays.load(Ordering::SeqCst), 0);
+    assert_eq!(observations.sessions_started.load(Ordering::SeqCst), 5);
+    assert_eq!(observations.sessions_finished.load(Ordering::SeqCst), 5);
 }

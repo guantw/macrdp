@@ -349,8 +349,15 @@ impl RdpServer {
 
     pub async fn run_connection(&mut self, stream: TcpStream) -> Result<()> {
         let result = self.run_connection_inner(stream).await;
-        self.release_inputs().await;
+        self.finish_connection().await;
         result
+    }
+
+    /// Finish cleanup after a connection ends or the owner cancels `run()`.
+    /// The connection future must be dropped before calling this method.
+    pub async fn finish_connection(&self) {
+        self.release_inputs().await;
+        self.display.lock().await.connection_closed().await;
     }
 
     /// Also called when the owner cancels the server during an active connection.
@@ -939,6 +946,10 @@ impl RdpServer {
         W: FramedWrite,
     {
         debug!("Client accepted");
+
+        if !result.reactivation {
+            self.display.lock().await.connection_started().await;
+        }
 
         if !result.input_events.is_empty() {
             debug!("Handling input event backlog from acceptor sequence");

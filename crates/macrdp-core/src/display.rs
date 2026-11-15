@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 
 use crate::bitrate_controller::{BitrateController, FrameStats, NetworkQuality, is_private_ip};
 use crate::cursor::CursorWatcher;
-use crate::display_power::DisplayPower;
+use crate::config::DisconnectAction;
+use crate::display_power::DisplaySession;
 use crate::handler::MouseCoordMapper;
 use crate::perf_stats::SharedPerfStats;
 
@@ -57,6 +58,8 @@ pub struct MacDisplay {
     hot_fps: Arc<AtomicU32>,
     /// Stop the service when sharing is cancelled from the macOS menu bar.
     stop_requested: Arc<tokio::sync::Notify>,
+    disconnect_action: Arc<Mutex<DisconnectAction>>,
+    session: Option<DisplaySession>,
 }
 
 impl MacDisplay {
@@ -75,6 +78,7 @@ impl MacDisplay {
         perf_stats: Option<SharedPerfStats>,
         hot_fps: Arc<AtomicU32>,
         stop_requested: Arc<tokio::sync::Notify>,
+        disconnect_action: Arc<Mutex<DisconnectAction>>,
     ) -> Self {
         let base_bitrate = bitrate_override
             .unwrap_or_else(|| macrdp_encode::screen_bitrate(width as u32, height as u32, frame_rate as f32, quality));
@@ -95,6 +99,8 @@ impl MacDisplay {
             perf_stats,
             hot_fps,
             stop_requested,
+            disconnect_action,
+            session: None,
         }
     }
 }
@@ -126,6 +132,17 @@ impl MacDisplay {
 
 #[async_trait::async_trait]
 impl RdpServerDisplay for MacDisplay {
+    async fn connection_started(&mut self) {
+        self.session = Some(DisplaySession::begin(*self.disconnect_action.lock().unwrap()));
+    }
+
+    async fn connection_closed(&mut self) {
+        if let Some(session) = self.session.as_mut() {
+            session.finish().await;
+        }
+        self.session = None;
+    }
+
     async fn size(&mut self) -> DesktopSize {
         DesktopSize { width: self.width, height: self.height }
     }
@@ -153,11 +170,6 @@ impl RdpServerDisplay for MacDisplay {
     }
 
     async fn updates(&mut self) -> Result<Box<dyn RdpServerDisplayUpdates>> {
-        // The server enters updates only after authentication/finalization. Keep this
-        // guard local until initialization succeeds, then transfer it to the stream.
-        let display_power = DisplayPower::acquire()
-            .map_err(|error| tracing::warn!(%error, "Display power request failed"))
-            .ok();
         // Apply hot-updated settings (written by the config task into GfxState / hot_fps).
         // fps first: an explicit target_bitrate must win over the fps-derived default.
         let hot_fps = self.hot_fps.load(Ordering::Relaxed);
@@ -236,7 +248,6 @@ impl RdpServerDisplay for MacDisplay {
         Ok(Box::new(MacDisplayUpdates {
             capturer,
             coord_mapper: self.coord_mapper.clone(),
-            _display_power: display_power,
             cursor,
             capture_config,
             encoder,
@@ -337,7 +348,6 @@ const SCK_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 struct MacDisplayUpdates {
     capturer: ScreenCapturer,
     coord_mapper: MouseCoordMapper,
-    _display_power: Option<DisplayPower>,
     /// Client-side cursor: pointer PDU on shape change (None = cursor is in the video frame).
     cursor: Option<CursorWatcher>,
     capture_config: CaptureConfig,
@@ -1440,6 +1450,8 @@ mod tests {
             perf_stats: None,
             hot_fps: Arc::new(AtomicU32::new(30)),
             stop_requested: Arc::new(tokio::sync::Notify::new()),
+            disconnect_action: Arc::new(Mutex::new(DisconnectAction::None)),
+            session: None,
         };
         display.set_resolution("5120x2880");
         assert_eq!(display.size().await, DesktopSize { width: 5120, height: 2880 });

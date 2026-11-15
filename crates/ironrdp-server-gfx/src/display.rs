@@ -338,6 +338,14 @@ pub trait RdpServerDisplay: Send {
     /// Return a display updates receiver
     async fn updates(&mut self) -> Result<Box<dyn RdpServerDisplayUpdates>>;
 
+    /// Called once after authentication, before any queued input is delivered.
+    /// Display reactivation (for example, a resize) does not start a new connection.
+    async fn connection_started(&mut self) {}
+
+    /// Called after display updates are dropped and held input is released.
+    /// Implementations should ignore calls without an active authenticated session.
+    async fn connection_closed(&mut self) {}
+
     /// Request a new size for the display
     fn request_layout(&mut self, layout: DisplayControlMonitorLayout) {
         debug!(?layout, "Requesting layout")
