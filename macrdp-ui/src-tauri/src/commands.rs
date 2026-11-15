@@ -158,6 +158,18 @@ pub async fn get_config(
 }
 
 #[tauri::command]
+pub async fn get_display_state(state: State<'_, Arc<AppState>>) -> Result<macrdp_core::DisplayState, String> {
+    if let Some(handle) = state.server_handle.lock().await.as_ref() {
+        if handle.status().running { return Ok(handle.display_state()); }
+    }
+    let target = state.ui_config.lock().await.display_target.clone();
+    Ok(macrdp_core::DisplayState {
+        target, applied_target: None,
+        displays: macrdp_core::list_displays().map_err(|e| e.to_string())?, error: None,
+    })
+}
+
+#[tauri::command]
 pub fn get_keyboard_keys() -> &'static [macrdp_core::KeyOption] {
     macrdp_core::KEY_OPTIONS
 }
@@ -201,6 +213,7 @@ pub async fn set_config(
         if let Some(handle) = guard.as_ref() {
             let config = state.ui_config.lock().await;
             match key.as_str() {
+                "display_target" => handle.update_config(macrdp_core::ConfigUpdate::DisplayTarget(config.display_target.clone())),
                 "frame_rate" => handle.update_config(macrdp_core::ConfigUpdate::FrameRate(config.frame_rate)),
                 "bitrate_mbps" => handle.update_config(macrdp_core::ConfigUpdate::BitrateKbps(config.bitrate_mbps * 1000)),
                 "log_level" => handle.update_config(macrdp_core::ConfigUpdate::LogLevel(config.log_level.clone())),

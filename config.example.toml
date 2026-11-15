@@ -28,6 +28,12 @@ width = 0
 # Set to a specific value (e.g. 1080) to force a fixed resolution
 height = 0
 
+# Remote source: primary, all (one combined canvas), or display with a stable UUID.
+# Switching changes capture only; local display modes and window placement stay intact.
+display_target = { mode = "primary" }
+# display_target = { mode = "all" }
+# display_target = { mode = "display", uuid = "DISPLAY-UUID" }
+
 # Target frame rate
 # Default: 60
 # Options: 30, 60, 120

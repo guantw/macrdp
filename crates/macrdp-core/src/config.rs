@@ -63,6 +63,7 @@ pub struct ServerConfig {
     pub width: u32,
     /// Resolution height (0 = auto-detect from display)
     pub height: u32,
+    pub display_target: macrdp_capture::DisplayTarget,
     pub username: Option<String>,
     pub password: Option<String>,
     pub cert_path: Option<PathBuf>,
@@ -112,6 +113,7 @@ impl Default for ServerConfig {
             frame_rate: 60,
             width: 0,
             height: 0,
+            display_target: macrdp_capture::DisplayTarget::Primary,
             username: None,
             password: None,
             cert_path: None,

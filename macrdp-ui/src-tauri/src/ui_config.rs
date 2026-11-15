@@ -27,6 +27,7 @@ pub struct UiConfig {
     // ── Display ─────────────────────────────────────────────
     #[serde(alias = "hidpi_scale")]
     pub resolution: String,
+    pub display_target: macrdp_core::DisplayTarget,
     pub show_cursor: bool,
 
     // ── Application ─────────────────────────────────────────
@@ -51,6 +52,7 @@ impl Default for UiConfig {
             username: "macrdp".to_string(),
             password: String::new(),
             resolution: "auto".to_string(),
+            display_target: macrdp_core::DisplayTarget::Primary,
             show_cursor: false,
             log_level: "warn".to_string(),
             theme: "system".to_string(),
@@ -111,6 +113,10 @@ impl UiConfig {
         value: &serde_json::Value,
     ) -> Result<bool, String> {
         match key {
+            "display_target" => {
+                self.display_target = serde_json::from_value(value.clone())
+                    .map_err(|error| format!("Invalid display target: {error}"))?;
+            }
             "disconnect_action" => {
                 self.disconnect_action = serde_json::from_value(value.clone())
                     .map_err(|error| format!("Invalid disconnect action: {error}"))?;
@@ -227,6 +233,7 @@ impl UiConfig {
             frame_rate: self.frame_rate,
             width: 0,  // auto-detect
             height: 0, // auto-detect
+            display_target: self.display_target.clone(),
             username: Some(self.username.clone()),
             password: if self.password.is_empty() {
                 None
@@ -257,6 +264,25 @@ impl UiConfig {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn display_selection_defaults_and_round_trips_through_ui_and_server_config() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config-ui.toml");
+        std::fs::write(&path, "port = 13389\n").unwrap();
+        let mut config = UiConfig::load_from(&path).unwrap();
+        assert_eq!(config.display_target, macrdp_core::DisplayTarget::Primary);
+        for value in [json!({"mode": "all"}), json!({"mode": "display", "uuid": "selected-display"})] {
+            assert!(!config.set_field("display_target", &value).unwrap());
+            config.save_to(&path).unwrap();
+            let restored = UiConfig::load_from(&path).unwrap();
+            assert_eq!(restored.display_target, config.display_target);
+            assert_eq!(restored.to_server_config().display_target, config.display_target);
+        }
+        let previous = config.display_target.clone();
+        assert!(config.set_field("display_target", &json!({"mode": "display"})).is_err());
+        assert_eq!(config.display_target, previous);
+    }
 
     #[test]
     fn disconnect_action_defaults_and_survives_save_reload() {

@@ -85,6 +85,14 @@ pub struct PermissionStatus {
     pub accessibility: bool,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct DisplayState {
+    pub target: macrdp_capture::DisplayTarget,
+    pub applied_target: Option<macrdp_capture::DisplayTarget>,
+    pub displays: Vec<macrdp_capture::DisplayInfo>,
+    pub error: Option<String>,
+}
+
 /// Hot-updatable configuration
 #[derive(Debug, Clone)]
 pub enum ConfigUpdate {
@@ -96,6 +104,7 @@ pub enum ConfigUpdate {
     Encoder(String),
     ChromaMode(String),
     DisconnectAction(crate::config::DisconnectAction),
+    DisplayTarget(macrdp_capture::DisplayTarget),
     Credentials { username: String, password: String },
 }
 

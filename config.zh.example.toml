@@ -28,6 +28,12 @@ width = 0
 # 设置具体值 (如 1080) 则强制使用固定分辨率, 忽略客户端请求
 height = 0
 
+# 远程画面: primary (主屏)、all (全部屏幕合成)，或 display + 稳定的显示器 UUID。
+# 切换只改变采集内容，不修改本机显示模式或移动窗口。
+display_target = { mode = "primary" }
+# display_target = { mode = "all" }
+# display_target = { mode = "display", uuid = "DISPLAY-UUID" }
+
 # 目标帧率
 # 默认值: 60
 # 可选值: 30, 60, 120

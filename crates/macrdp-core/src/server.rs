@@ -83,6 +83,8 @@ pub struct ServerHandle {
     config_tx: tokio::sync::mpsc::UnboundedSender<ConfigUpdate>,
     keyboard_mappings: Arc<RwLock<macrdp_input::KeyboardMappings>>,
     keyboard_recording: Arc<Mutex<Option<u32>>>,
+    display_target: tokio::sync::watch::Sender<macrdp_capture::DisplayTarget>,
+    display_state: Arc<RwLock<DisplayState>>,
 }
 
 impl ServerHandle {
@@ -143,6 +145,15 @@ impl ServerHandle {
         *self.keyboard_recording.lock().unwrap() = session;
     }
 
+    pub fn display_state(&self) -> DisplayState {
+        let mut state = self.display_state.read().unwrap().clone();
+        state.target = self.display_target.borrow().clone();
+        if state.applied_target.is_none() {
+            if let Ok(displays) = macrdp_capture::list_displays() { state.displays = displays; }
+        }
+        state
+    }
+
     /// Gracefully stop the server.
     pub async fn stop(&self) -> Result<()> {
         // `stopped` is also set by the server thread when it exits on its own, so do not
@@ -199,6 +210,8 @@ struct ServerThreadArgs {
     config_rx: tokio::sync::mpsc::UnboundedReceiver<ConfigUpdate>,
     keyboard_mappings: Arc<RwLock<macrdp_input::KeyboardMappings>>,
     keyboard_recording: Arc<Mutex<Option<u32>>>,
+    display_target: tokio::sync::watch::Sender<macrdp_capture::DisplayTarget>,
+    display_state: Arc<RwLock<DisplayState>>,
     perf_stats: Option<SharedPerfStats>,
     /// Hot-updatable capture frame rate (read by MacDisplay on each new connection).
     hot_fps: Arc<AtomicU32>,
@@ -303,37 +316,13 @@ async fn start_server_inner(
     let (cert_path, key_path) =
         tls::ensure_tls_files(config.cert_path.as_deref(), config.key_path.as_deref())?;
 
-    // Display detection — SCK for capture sizing, CG for mouse mapping
-    let (sck_w, sck_h) = match permissions::detect_display_size() {
-        Ok((w, h)) => {
-            tracing::info!(width = w, height = h, "SCK logical display size");
-            (w as u16, h as u16)
-        }
-        Err(e) => {
-            tracing::warn!("Failed to detect SCK display size: {e}, defaulting to 1920x1080");
-            (1920u16, 1080u16)
-        }
-    };
-    let (cg_w, cg_h) = match macrdp_capture::detect_cg_display_size() {
-        Ok((w, h)) => {
-            tracing::info!(width = w, height = h, "CG logical display size (CGEvent coordinate space)");
-            (w as u16, h as u16)
-        }
-        Err(e) => {
-            tracing::warn!("Failed to detect CG display size: {e}, falling back to SCK size");
-            (sck_w, sck_h)
-        }
-    };
-    if sck_w != cg_w || sck_h != cg_h {
-        tracing::warn!(sck_w, sck_h, cg_w, cg_h, "SCK and CG display sizes differ!");
-    }
-
-    // Resolution
+    let layout = macrdp_capture::DesktopLayout::new(
+        macrdp_capture::list_displays()?, &config.display_target, 0, 0,
+    )?;
+    let (cg_w, cg_h) = (layout.logical_size.0 as u16, layout.logical_size.1 as u16);
     let (width, height) = if config.width > 0 && config.height > 0 {
         (config.width as u16, config.height as u16)
-    } else {
-        (sck_w, sck_h)
-    };
+    } else { (cg_w, cg_h) };
 
     // Quality / encoder / chroma
     let quality = match config.quality.as_deref() {
@@ -346,9 +335,8 @@ async fn start_server_inner(
 
     // Resolution
     let res_mode = config.resolution.as_deref().unwrap_or("auto");
-    let pixel_size = macrdp_capture::detect_display_pixel_size()
-        .map(|(w, h)| (w as u16, h as u16))
-        .unwrap_or((width, height));
+    let pixel_size = (layout.native_size.0.min(u16::MAX as u32) as u16,
+        layout.native_size.1.min(u16::MAX as u32) as u16);
     let (width, height) = if config.width > 0 && config.height > 0 && res_mode == "auto" {
         (width, height)
     } else {
@@ -373,6 +361,10 @@ async fn start_server_inner(
     let hot_fps = Arc::new(AtomicU32::new(config.frame_rate));
     let keyboard_mappings = Arc::new(RwLock::new(config.keyboard_mappings.clone()));
     let keyboard_recording = Arc::new(Mutex::new(None));
+    let (display_target, _) = tokio::sync::watch::channel(config.display_target.clone());
+    let display_state = Arc::new(RwLock::new(DisplayState {
+        target: layout.target, applied_target: None, displays: layout.available, error: None,
+    }));
     let stopped = Arc::new(AtomicBool::new(false));
 
     // Pack everything the server thread needs
@@ -393,6 +385,8 @@ async fn start_server_inner(
         config_rx,
         keyboard_mappings: Arc::clone(&keyboard_mappings),
         keyboard_recording: Arc::clone(&keyboard_recording),
+        display_target: display_target.clone(),
+        display_state: Arc::clone(&display_state),
         perf_stats,
         hot_fps: Arc::clone(&hot_fps),
     };
@@ -475,6 +469,8 @@ async fn start_server_inner(
         config_tx,
         keyboard_mappings,
         keyboard_recording,
+        display_target,
+        display_state,
     });
 
     Ok(handle)
@@ -525,6 +521,7 @@ fn run_server_thread(args: ServerThreadArgs) -> bool {
 
         // Create input handler (clone coord_mapper — shared with display for resize sync)
         let input_handler = MacInputHandler::new(args.coord_mapper.clone())
+            .with_display_target(args.display_target.clone())
             .with_keyboard_mappings(args.keyboard_mappings)
             .with_keyboard_recording(args.keyboard_recording, Arc::clone(&args.handler));
 
@@ -584,6 +581,8 @@ fn run_server_thread(args: ServerThreadArgs) -> bool {
             Arc::clone(&args.hot_fps),
             Arc::clone(&args.shutdown_notify),
             Arc::clone(&disconnect_action),
+            args.display_target.subscribe(),
+            Arc::clone(&args.display_state),
         );
 
         // Build RDP server (this is the !Send type)
@@ -679,6 +678,9 @@ fn run_server_thread(args: ServerThreadArgs) -> bool {
                     ConfigUpdate::DisconnectAction(action) => {
                         tracing::info!(?action, "Hot-update: disconnect_action (next connection)");
                         *disconnect_action.lock().unwrap() = action;
+                    }
+                    ConfigUpdate::DisplayTarget(target) => {
+                        args.display_target.send_replace(target);
                     }
                     ConfigUpdate::Credentials { username, password } => {
                         tracing::info!(%username, "Hot-update: credentials");

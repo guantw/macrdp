@@ -109,6 +109,7 @@ pub fn run() {
             commands::get_connections,
             commands::get_permissions,
             commands::get_config,
+            commands::get_display_state,
             commands::get_keyboard_keys,
             commands::set_keyboard_recording,
             commands::set_config,

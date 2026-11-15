@@ -15,6 +15,7 @@ import { Alert, AlertDescription } from "../components/ui/alert";
 import { Button } from "../components/ui/button";
 import { SettingRow } from "../components/SettingRow";
 import { useTheme } from "../contexts/ThemeContext";
+import { DisplaySelector } from "../components/DisplaySelector";
 
 const categories = [
   { id: "rdp", label: "RDP 服务" },
@@ -289,6 +290,7 @@ function Settings() {
 
         {activeCategory === "display" && (
           <CategorySection title="显示">
+            <div className="bg-card rounded-[6px] px-3 py-2"><DisplaySelector /></div>
             <SettingRow label="分辨率" description="新连接生效，Auto 跟随屏幕">
               <Select
                 value={config.resolution || "auto"}

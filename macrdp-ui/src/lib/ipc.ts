@@ -9,6 +9,7 @@ import type {
   TrafficStats,
   UiConfig,
   KeyOption,
+  DisplayState,
 } from "./types";
 
 export const api = {
@@ -19,6 +20,7 @@ export const api = {
   getConnections: () => invoke<Connection[]>("get_connections"),
   getPermissions: () => invoke<PermissionStatus>("get_permissions"),
   getConfig: () => invoke<UiConfig>("get_config"),
+  getDisplayState: () => invoke<DisplayState>("get_display_state"),
   getKeyboardKeys: () => invoke<KeyOption[]>("get_keyboard_keys"),
   setKeyboardRecording: (session: number | null) => invoke<void>("set_keyboard_recording", { session }),
   setConfig: (key: string, value: unknown) =>

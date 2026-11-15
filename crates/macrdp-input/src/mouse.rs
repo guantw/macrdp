@@ -27,7 +27,7 @@ pub const LINES_PER_NOTCH: i32 = 3;
 /// Max interval between clicks to count as a multi-click.
 const MULTI_CLICK_INTERVAL: Duration = Duration::from_millis(500);
 /// Max cursor movement (px, per axis) between clicks to count as a multi-click.
-const MULTI_CLICK_SLOP: u16 = 4;
+const MULTI_CLICK_SLOP: u32 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MouseButton {
@@ -73,8 +73,8 @@ impl MouseButton {
 struct LastClick {
     button: MouseButton,
     at: Instant,
-    x: u16,
-    y: u16,
+    x: i32,
+    y: i32,
     count: i64,
 }
 
@@ -90,7 +90,7 @@ struct MouseState {
 }
 
 /// Compute the `kCGMouseEventClickState` for a new press.
-fn next_click_count(prev: Option<&LastClick>, button: MouseButton, now: Instant, x: u16, y: u16) -> i64 {
+fn next_click_count(prev: Option<&LastClick>, button: MouseButton, now: Instant, x: i32, y: i32) -> i64 {
     match prev {
         Some(p)
             if p.button == button
@@ -136,7 +136,7 @@ impl MouseInjector {
             .find(|b| self.state.pressed & b.bit() != 0)
     }
 
-    pub fn move_to(&mut self, x: u16, y: u16) -> Result<()> {
+    pub fn move_to(&mut self, x: i32, y: i32) -> Result<()> {
         let point = CGPoint::new(x as f64, y as f64);
         let source = Self::source()?;
         let (event_type, cg_button) = match self.held_button() {
@@ -158,7 +158,7 @@ impl MouseInjector {
         Ok(())
     }
 
-    pub fn button_event(&mut self, button: MouseButton, pressed: bool, x: u16, y: u16) -> Result<()> {
+    pub fn button_event(&mut self, button: MouseButton, pressed: bool, x: i32, y: i32) -> Result<()> {
         let point = CGPoint::new(x as f64, y as f64);
 
         let click_count = if pressed {
@@ -217,7 +217,7 @@ impl MouseInjector {
 mod tests {
     use super::*;
 
-    fn click(button: MouseButton, at: Instant, x: u16, y: u16, count: i64) -> LastClick {
+    fn click(button: MouseButton, at: Instant, x: i32, y: i32, count: i64) -> LastClick {
         LastClick { button, at, x, y, count }
     }
 
@@ -242,6 +242,9 @@ mod tests {
         let t1 = t0 + Duration::from_millis(100);
         assert_eq!(next_click_count(Some(&first), MouseButton::Left, t1, 10, 15), 1);
         assert_eq!(next_click_count(Some(&first), MouseButton::Right, t1, 10, 10), 1);
+        let left_display = click(MouseButton::Left, t0, -1920, -100, 1);
+        assert_eq!(next_click_count(Some(&left_display), MouseButton::Left, t1, -1918, -99), 2);
+        assert_eq!(next_click_count(Some(&left_display), MouseButton::Left, t1, 10, -100), 1);
     }
 
     #[test]

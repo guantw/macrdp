@@ -17,6 +17,7 @@ struct CoordState {
     rdp_w: f64,
     rdp_h: f64,
     content_rect: Option<(f64, f64, f64, f64)>,
+    displays: Vec<macrdp_capture::DisplayGeometry>,
 }
 
 impl MouseCoordMapper {
@@ -31,23 +32,49 @@ impl MouseCoordMapper {
             rdp_w: rdp_w.max(1) as f64,
             rdp_h: rdp_h.max(1) as f64,
             content_rect: None,
+            displays: Vec::new(),
         })))
     }
 
-    pub fn map(&self, rdp_x: u16, rdp_y: u16) -> (u16, u16) {
+    pub fn map(&self, rdp_x: u16, rdp_y: u16) -> (i32, i32) {
         let s = self.0.lock().unwrap();
+        if !s.displays.is_empty() {
+            // Gaps and letterbox bars clamp to the nearest visible display.
+            let (area, x, y, _) = s.displays.iter().map(|area| {
+                let (x, y, w, h) = area.pixels;
+                let px = (rdp_x as f64).clamp(x, x + (w - 1.0).max(0.0));
+                let py = (rdp_y as f64).clamp(y, y + (h - 1.0).max(0.0));
+                let distance = (px - rdp_x as f64).powi(2) + (py - rdp_y as f64).powi(2);
+                (area, px, py, distance)
+            }).min_by(|a, b| a.3.total_cmp(&b.3)).unwrap();
+            let (px, py, pw, ph) = area.pixels;
+            let (lx, ly, lw, lh) = area.logical;
+            return ((lx + ((x - px) * lw / pw).clamp(0.0, lw - 1.0)).floor() as i32,
+                (ly + ((y - py) * lh / ph).clamp(0.0, lh - 1.0)).floor() as i32);
+        }
         let (x, y, w, h) = s.content_rect.unwrap_or((0.0, 0.0, s.rdp_w, s.rdp_h));
         let mac_x = ((rdp_x as f64 - x) * s.logical_w / w)
-            .clamp(0.0, (s.logical_w - 1.0).max(0.0)) as u16;
+            .clamp(0.0, (s.logical_w - 1.0).max(0.0)) as i32;
         let mac_y = ((rdp_y as f64 - y) * s.logical_h / h)
-            .clamp(0.0, (s.logical_h - 1.0).max(0.0)) as u16;
+            .clamp(0.0, (s.logical_h - 1.0).max(0.0)) as i32;
         (mac_x, mac_y)
     }
 
     /// RDP pixels per macOS logical point (horizontal).
     pub fn scale(&self) -> f64 {
         let s = self.0.lock().unwrap();
-        s.rdp_w / s.logical_w.max(1.0)
+        s.displays.first().map_or(s.rdp_w / s.logical_w.max(1.0), |d| d.pixels.2 / d.logical.2)
+    }
+
+    pub fn update_displays(&self, displays: &[macrdp_capture::DisplayGeometry]) {
+        let mut state = self.0.lock().unwrap();
+        if !displays.is_empty() {
+            let left = displays.iter().map(|d| d.logical.0).fold(f64::INFINITY, f64::min);
+            let top = displays.iter().map(|d| d.logical.1).fold(f64::INFINITY, f64::min);
+            state.logical_w = displays.iter().map(|d| d.logical.0 + d.logical.2).fold(f64::NEG_INFINITY, f64::max) - left;
+            state.logical_h = displays.iter().map(|d| d.logical.1 + d.logical.3).fold(f64::NEG_INFINITY, f64::max) - top;
+        }
+        state.displays = displays.to_vec();
     }
 
     pub fn logical_size(&self) -> (u16, u16) {
@@ -81,6 +108,7 @@ impl MouseCoordMapper {
         s.rdp_w = rdp_w.max(1) as f64;
         s.rdp_h = rdp_h.max(1) as f64;
         s.content_rect = None;
+        s.displays.clear();
         tracing::info!(
             new_rdp_w = rdp_w, new_rdp_h = rdp_h,
             old_rdp_w = old_w, old_rdp_h = old_h,
@@ -94,13 +122,16 @@ impl MouseCoordMapper {
 pub struct MacInputHandler {
     keyboard: Option<KeyboardInjector>,
     mouse: Option<MouseInjector>,
-    last_mouse_x: u16,
-    last_mouse_y: u16,
+    last_mouse_x: i32,
+    last_mouse_y: i32,
     coord_mapper: MouseCoordMapper,
     keyboard_mappings: Arc<RwLock<KeyboardMappings>>,
     keyboard_recording: Arc<Mutex<Option<u32>>>,
     recording_session: Option<u32>,
     events: Option<Arc<dyn ServerEventHandler>>,
+    display_target: Option<tokio::sync::watch::Sender<macrdp_capture::DisplayTarget>>,
+    held_keys: std::collections::HashSet<u16>,
+    display_keys: std::collections::HashSet<u16>,
 }
 
 impl MacInputHandler {
@@ -128,7 +159,15 @@ impl MacInputHandler {
             keyboard_recording: Arc::new(Mutex::new(None)),
             recording_session: None,
             events: None,
+            display_target: None,
+            held_keys: Default::default(),
+            display_keys: Default::default(),
         }
+    }
+
+    pub fn with_display_target(mut self, target: tokio::sync::watch::Sender<macrdp_capture::DisplayTarget>) -> Self {
+        self.display_target = Some(target);
+        self
     }
 
     pub fn with_keyboard_recording(
@@ -151,6 +190,8 @@ impl RdpServerInputHandler for MacInputHandler {
     fn keyboard(&mut self, event: KeyboardEvent) {
         let session = *self.keyboard_recording.lock().unwrap();
         if session != self.recording_session {
+            self.held_keys.clear();
+            self.display_keys.clear();
             if let Some(kb) = &mut self.keyboard {
                 if let Err(error) = kb.release_for_recording() {
                     tracing::warn!(%error, "Failed to release keyboard input for recording");
@@ -174,6 +215,34 @@ impl RdpServerInputHandler for MacInputHandler {
             }
             return;
         }
+        if let KeyboardEvent::Pressed { code, extended } | KeyboardEvent::Released { code, extended } = event {
+            let scan = u16::from(code) | if extended { 0x100 } else { 0 };
+            let pressed = matches!(event, KeyboardEvent::Pressed { .. });
+            if !pressed {
+                self.held_keys.remove(&scan);
+                if self.display_keys.remove(&scan) { return; }
+            } else {
+                let fresh = self.held_keys.insert(scan);
+                let control = self.held_keys.contains(&0x1d) || self.held_keys.contains(&0x11d);
+                let alt = self.held_keys.contains(&0x38) || self.held_keys.contains(&0x138);
+                let shift = self.held_keys.contains(&0x2a) || self.held_keys.contains(&0x36);
+                let meta = self.held_keys.contains(&0x15b) || self.held_keys.contains(&0x15c);
+                if self.display_keys.contains(&scan) { return; }
+                if fresh && control && alt && shift && !meta && (0x02..=0x0b).contains(&scan) {
+                    if let Some(tx) = &self.display_target {
+                        let target = if scan == 0x0b { Some(macrdp_capture::DisplayTarget::All) } else {
+                            macrdp_capture::list_displays().ok().and_then(|displays| displays.get((scan - 2) as usize)
+                                .map(|d| macrdp_capture::DisplayTarget::Display { uuid: d.uuid.clone() }))
+                        };
+                        if let Some(target) = target {
+                            tx.send_replace(target);
+                            self.display_keys.insert(scan);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
         let Some(kb) = &mut self.keyboard else { return };
 
         let result = match event {
@@ -193,6 +262,8 @@ impl RdpServerInputHandler for MacInputHandler {
     }
 
     fn release_all(&mut self) {
+        self.held_keys.clear();
+        self.display_keys.clear();
         if let Some(keyboard) = &mut self.keyboard {
             if let Err(error) = keyboard.release_all() {
                 tracing::warn!(%error, "Failed to release keyboard input");
@@ -250,6 +321,62 @@ mod tests {
     use super::*;
 
     #[test]
+    fn display_shortcut_switches_without_native_input_and_ignores_key_repeat() {
+        let (target, mut changes) = tokio::sync::watch::channel(macrdp_capture::DisplayTarget::Primary);
+        let mut input = MacInputHandler {
+            keyboard: None, mouse: None, last_mouse_x: 0, last_mouse_y: 0,
+            coord_mapper: MouseCoordMapper::new(1920, 1080, 1920, 1080),
+            keyboard_mappings: Arc::new(RwLock::new(KeyboardMappings::default())),
+            keyboard_recording: Arc::new(Mutex::new(None)), recording_session: None,
+            events: None, display_target: Some(target), held_keys: Default::default(), display_keys: Default::default(),
+        };
+        for code in [0x1d, 0x38, 0x2a, 0x0b] {
+            input.keyboard(KeyboardEvent::Pressed { code, extended: false });
+        }
+        assert_eq!(*changes.borrow_and_update(), macrdp_capture::DisplayTarget::All);
+        input.keyboard(KeyboardEvent::Pressed { code: 0x0b, extended: false });
+        assert!(!changes.has_changed().unwrap());
+        input.keyboard(KeyboardEvent::Released { code: 0x0b, extended: false });
+        assert!(input.display_keys.is_empty());
+        input.release_all();
+        assert!(input.held_keys.is_empty());
+        input.keyboard(KeyboardEvent::Pressed { code: 0x0b, extended: false });
+        assert!(!changes.has_changed().unwrap(), "a plain zero after reconnect is not a shortcut");
+        input.release_all();
+        input.keyboard(KeyboardEvent::Pressed { code: 0x5b, extended: true });
+        for code in [0x1d, 0x38, 0x2a, 0x0b] {
+            input.keyboard(KeyboardEvent::Pressed { code, extended: false });
+        }
+        assert!(!changes.has_changed().unwrap(), "additional modifiers keep their normal mapping");
+        *input.keyboard_recording.lock().unwrap() = Some(1);
+        for code in [0x1d, 0x38, 0x2a, 0x0b] {
+            input.keyboard(KeyboardEvent::Pressed { code, extended: false });
+        }
+        assert!(!changes.has_changed().unwrap(), "the mapping recorder owns input while recording");
+    }
+
+    #[test]
+    fn multi_display_mouse_mapping_uses_each_frames_content_and_signed_global_origin() {
+        use macrdp_capture::DisplayGeometry;
+        let mapper = MouseCoordMapper::new(3840, 1280, 3840, 2160);
+        mapper.update_displays(&[
+            DisplayGeometry { pixels: (1920.0, 440.0, 1920.0, 1280.0), logical: (0.0, 0.0, 1920.0, 1280.0) },
+            DisplayGeometry { pixels: (0.0, 501.0, 1920.0, 1080.0), logical: (-1920.0, 61.0, 1920.0, 1080.0) },
+        ]);
+        assert_eq!(mapper.map(2880, 1080), (960, 640));
+        assert_eq!(mapper.map(960, 1041), (-960, 601));
+        assert_eq!(mapper.map(1919, 1580), (-1, 1140));
+        assert_eq!(mapper.map(0, 0), (-1920, 61)); // gap clamps to the left display
+        // Switching to a portrait display above the primary, with Retina scaling and bars.
+        mapper.update_displays(&[DisplayGeometry {
+            pixels: (1200.0, 0.0, 1440.0, 2160.0), logical: (100.0, -1080.0, 720.0, 1080.0),
+        }]);
+        assert_eq!(mapper.map(1920, 1080), (460, -540));
+        assert_eq!(mapper.map(3839, 2159), (819, -1));
+        assert_eq!(mapper.scale(), 2.0);
+    }
+
+    #[test]
     fn recording_reports_original_remote_keys_before_mapping_or_injection() {
         #[derive(Default)]
         struct Events(Mutex<Vec<RecordedKey>>);
@@ -267,6 +394,7 @@ mod tests {
             keyboard_mappings: Arc::new(RwLock::new(KeyboardMappings::default())),
             keyboard_recording: Arc::clone(&recording), recording_session: None,
             events: Some(events.clone()),
+            display_target: None, held_keys: Default::default(), display_keys: Default::default(),
         };
         input.keyboard(KeyboardEvent::Pressed { code: 0x38, extended: false });
         input.keyboard(KeyboardEvent::Pressed { code: 0x2E, extended: false });

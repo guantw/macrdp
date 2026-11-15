@@ -6,11 +6,11 @@ use ironrdp_server::{
     UncompressedRect, gfx::GfxState,
 };
 use macrdp_audio::SharedAudioTx;
-use macrdp_capture::{CaptureConfig, CapturePixelFormat, CapturedFrame, CgFallbackCapturer, FrameData, SafePixelBuffer, ScreenCapturer};
+use macrdp_capture::{CaptureConfig, CapturePixelFormat, CapturedFrame, DesktopCapturer, DisplayTarget, FrameData, SafePixelBuffer};
 use macrdp_encode::{self, EncoderConfig, Quality, VideoEncoder};
 use std::num::{NonZeroU16, NonZeroUsize};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use crate::bitrate_controller::{BitrateController, FrameStats, NetworkQuality, is_private_ip};
@@ -60,6 +60,8 @@ pub struct MacDisplay {
     stop_requested: Arc<tokio::sync::Notify>,
     disconnect_action: Arc<Mutex<DisconnectAction>>,
     session: Option<DisplaySession>,
+    display_target: tokio::sync::watch::Receiver<DisplayTarget>,
+    display_state: Arc<RwLock<crate::callbacks::DisplayState>>,
 }
 
 impl MacDisplay {
@@ -79,13 +81,16 @@ impl MacDisplay {
         hot_fps: Arc<AtomicU32>,
         stop_requested: Arc<tokio::sync::Notify>,
         disconnect_action: Arc<Mutex<DisconnectAction>>,
+        display_target: tokio::sync::watch::Receiver<DisplayTarget>,
+        display_state: Arc<RwLock<crate::callbacks::DisplayState>>,
     ) -> Self {
         let base_bitrate = bitrate_override
             .unwrap_or_else(|| macrdp_encode::screen_bitrate(width as u32, height as u32, frame_rate as f32, quality));
         tracing::info!(base_bitrate_mbps = base_bitrate as f64 / 1_000_000.0, "Base bitrate");
-        let native_size = macrdp_capture::detect_display_pixel_size()
-            .map(|(w, h)| (w.min(u16::MAX as u32) as u16, h.min(u16::MAX as u32) as u16))
-            .ok();
+        let native_size = macrdp_capture::list_displays().ok().and_then(|displays|
+            macrdp_capture::DesktopLayout::new(displays, &display_target.borrow(), 0, 0).ok()
+        ).map(|layout| (layout.native_size.0.min(u16::MAX as u32) as u16,
+            layout.native_size.1.min(u16::MAX as u32) as u16));
         let (max_width, max_height) = native_size
             .map(|(w, h)| (width.max(w), height.max(h)))
             .unwrap_or((width.max(3840), height.max(2160)));
@@ -101,6 +106,8 @@ impl MacDisplay {
             stop_requested,
             disconnect_action,
             session: None,
+            display_target,
+            display_state,
         }
     }
 }
@@ -132,6 +139,23 @@ impl MacDisplay {
 
 #[async_trait::async_trait]
 impl RdpServerDisplay for MacDisplay {
+    fn prepare_connection(&mut self) {
+        let target = self.display_target.borrow().clone();
+        match macrdp_capture::list_displays().and_then(|displays|
+            macrdp_capture::DesktopLayout::new(displays, &target, 0, 0)
+        ) {
+            Ok(layout) => {
+                let native = (layout.native_size.0.min(u16::MAX as u32) as u16,
+                    layout.native_size.1.min(u16::MAX as u32) as u16);
+                self.native_size = Some(native);
+                self.max_width = if self.fixed_resolution { native.0.max(self.width) } else { native.0 };
+                self.max_height = if self.fixed_resolution { native.1.max(self.height) } else { native.1 };
+                if !self.fixed_resolution { self.apply_resize(native.0, native.1, "selected-displays"); }
+            }
+            Err(error) => tracing::warn!(%error, "Keeping the previous desktop size until displays are available"),
+        }
+    }
+
     async fn connection_started(&mut self) {
         self.session = Some(DisplaySession::begin(*self.disconnect_action.lock().unwrap()));
     }
@@ -141,6 +165,7 @@ impl RdpServerDisplay for MacDisplay {
             session.finish().await;
         }
         self.session = None;
+        self.display_state.write().unwrap().applied_target = None;
     }
 
     async fn size(&mut self) -> DesktopSize {
@@ -214,7 +239,7 @@ impl RdpServerDisplay for MacDisplay {
         }
         let zero_copy = encoder.as_ref().is_some_and(|e| e.supports_pixel_buffer()) && !self.mode_444;
 
-        let capture_config = CaptureConfig {
+        let mut capture_config = CaptureConfig {
             width: self.width as u32,
             height: self.height as u32,
             frame_rate: self.frame_rate,
@@ -228,9 +253,15 @@ impl RdpServerDisplay for MacDisplay {
         // Read the current audio sender from the shared slot (set by AudioFactory per connection)
         let audio_tx = self.shared_audio_tx.as_ref()
             .and_then(|shared| shared.lock().unwrap().clone());
-        let capturer = ScreenCapturer::new_when_display_ready(
-            capture_config.clone(), audio_tx, Arc::clone(&self.stop_requested),
+        let target = self.display_target.borrow_and_update().clone();
+        let capturer = DesktopCapturer::new(
+            capture_config.clone(), &target, audio_tx, Arc::clone(&self.stop_requested), true,
         ).await?;
+        capture_config.pixel_format = capturer.pixel_format();
+        *self.display_state.write().unwrap() = crate::callbacks::DisplayState {
+            target: capturer.layout.target.clone(), applied_target: Some(capturer.layout.target.clone()),
+            displays: capturer.layout.available.clone(), error: None,
+        };
 
         let (peer_addr, max_pointer, suppress_notify) = {
             let gfx = self.gfx_state.lock().unwrap();
@@ -277,6 +308,10 @@ impl RdpServerDisplay for MacDisplay {
             capture_format_dirty: false,
             flush_fail_streak: 0,
             next_flush_at: Instant::now(),
+            display_target: self.display_target.clone(),
+            display_state: Arc::clone(&self.display_state),
+            last_topology_check: Instant::now(),
+            requested_target: target,
         }))
     }
 }
@@ -292,7 +327,7 @@ fn build_encoder(cfg: EncoderConfig) -> Option<Box<dyn VideoEncoder>> {
 /// `update_configuration` may never call back; the blocking-pool thread stays stuck, the
 /// display loop must not. The capturer bounds the SCK call itself as well — this outer
 /// timeout is a belt-and-braces guard that also covers the blocking-pool hop.
-async fn set_fps_with_timeout(capturer: &ScreenCapturer, fps: u32) -> Result<()> {
+async fn set_fps_with_timeout(capturer: &mut DesktopCapturer, fps: u32) -> Result<()> {
     match tokio::time::timeout(SET_FPS_TIMEOUT, capturer.set_frame_rate_async(fps)).await {
         Ok(r) => r,
         Err(_) => anyhow::bail!("SCStream frame rate update timed out after {:?}", SET_FPS_TIMEOUT),
@@ -346,7 +381,7 @@ const IDLE_IDR_INTERVAL: Duration = Duration::from_secs(10);
 const SCK_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
 struct MacDisplayUpdates {
-    capturer: ScreenCapturer,
+    capturer: DesktopCapturer,
     coord_mapper: MouseCoordMapper,
     /// Client-side cursor: pointer PDU on shape change (None = cursor is in the video frame).
     cursor: Option<CursorWatcher>,
@@ -406,6 +441,10 @@ struct MacDisplayUpdates {
     flush_fail_streak: u32,
     /// Earliest time for the next flush replay (see `flush_fail_streak`).
     next_flush_at: Instant,
+    display_target: tokio::sync::watch::Receiver<DisplayTarget>,
+    display_state: Arc<RwLock<crate::callbacks::DisplayState>>,
+    last_topology_check: Instant,
+    requested_target: DisplayTarget,
 }
 
 /// How long to wait for the client to open and negotiate the GFX channel before falling
@@ -451,6 +490,7 @@ impl RdpServerDisplayUpdates for MacDisplayUpdates {
         // Never returns `Ok(None)` — the server treats that as disconnect; a skipped frame
         // (`encode_and_send` → `None`) just loops for the next one.
         loop {
+            self.refresh_displays().await;
             // A frame reached the client (live / idle IDR / flush) — the encoder is passing
             // frames again, so the flush backoff starts over for the next unsent frame.
             if self.flush_fail_streak > 0 && !self.cache_unsent {
@@ -491,6 +531,9 @@ impl RdpServerDisplayUpdates for MacDisplayUpdates {
             } else {
                 idle_deadline
             };
+            // Wake even on a static desktop so plug/unplug and selection changes apply.
+            let topology_in = Duration::from_secs(1).saturating_sub(self.last_topology_check.elapsed());
+            let idle_deadline = Some(idle_deadline.map_or(topology_in, |d| d.min(topology_in)));
             // Cursor shape changes preempt frame waiting (mpsc recv on both sides is cancel-safe).
             let (cur, cap) = (&mut self.cursor, &mut self.capturer);
             let cursor_changed = async {
@@ -502,6 +545,8 @@ impl RdpServerDisplayUpdates for MacDisplayUpdates {
             let event = if let Some(timeout) = idle_deadline {
                 let waited = tokio::select! {
                     biased;
+                    _ = self.display_target.changed() => { self.display_target.mark_changed(); continue; },
+                    _ = self.suppress_notify.notified(), if self.suppressed => continue,
                     p = cursor_changed => Err(p),
                     r = tokio::time::timeout(timeout, cap.next_frame()) => Ok(r),
                 };
@@ -573,7 +618,7 @@ impl RdpServerDisplayUpdates for MacDisplayUpdates {
                             // While suppressed the capturer stays at 1 fps; the restore edge
                             // in `sync_suppressed` applies `last_applied_fps`.
                             if !self.suppressed {
-                                let _ = set_fps_with_timeout(&self.capturer, target_fps).await;
+                                let _ = set_fps_with_timeout(&mut self.capturer, target_fps).await;
                             }
                             self.last_applied_fps = target_fps;
                         }
@@ -605,7 +650,11 @@ impl RdpServerDisplayUpdates for MacDisplayUpdates {
             // Drain anything already buffered and keep only the newest frame — queued
             // frames add latency, but the newest one must never be dropped.
             let mut frame = frame;
-            while let Some(macrdp_capture::CaptureEvent::Frame(mut newer)) = self.capturer.try_next_frame() {
+            // Composite capture already drains all source slots once. Re-composing
+            // in this loop could starve sending when a large canvas takes longer
+            // to copy than the next screen frame takes to arrive.
+            while !self.capturer.is_composite() {
+                let Some(macrdp_capture::CaptureEvent::Frame(mut newer)) = self.capturer.try_next_frame() else { break };
                 // The older frame is never sent, so its dirty rects must survive into the newer
                 // one (empty = whole frame, which already covers everything).
                 if frame.dirty_rects.is_empty() || newer.dirty_rects.is_empty() {
@@ -617,9 +666,8 @@ impl RdpServerDisplayUpdates for MacDisplayUpdates {
                 }
                 frame = newer;
             }
-            self.coord_mapper.update_capture_geometry(
-                self.capturer.content_rect(), self.capturer.logical_size(),
-            );
+            self.coord_mapper.update_displays(self.capturer.geometry());
+            if let Some(cursor) = &self.cursor { cursor.set_scale(self.coord_mapper.scale()); }
             if let Some(update) = self.encode_and_send(frame).await? {
                 return Ok(Some(update));
             }
@@ -628,6 +676,42 @@ impl RdpServerDisplayUpdates for MacDisplayUpdates {
 }
 
 impl MacDisplayUpdates {
+    fn replace_capturer(&mut self, capturer: DesktopCapturer) {
+        *self.display_state.write().unwrap() = crate::callbacks::DisplayState {
+            target: capturer.layout.target.clone(), applied_target: Some(capturer.layout.target.clone()),
+            displays: capturer.layout.available.clone(), error: None,
+        };
+        self.capture_config.pixel_format = capturer.pixel_format();
+        self.capturer = capturer;
+        self.last_frame_cache = None;
+        self.cache_unsent = false;
+        self.idle_frame_count = 0;
+        self.keyframe_requested = true;
+        self.capture_format_dirty = true;
+    }
+
+    async fn refresh_displays(&mut self) {
+        let selection_changed = self.display_target.has_changed().unwrap_or(false);
+        let requested = self.display_target.borrow_and_update().clone();
+        let selection_changed = selection_changed || requested != self.requested_target;
+        let topology_changed = if self.last_topology_check.elapsed() >= Duration::from_secs(1) {
+            self.last_topology_check = Instant::now();
+            macrdp_capture::list_displays().is_ok_and(|d| d != self.capturer.layout.available)
+        } else { false };
+        if !selection_changed && !topology_changed { return; }
+        self.requested_target = requested;
+        match self.new_capturer(self.requested_target.clone()).await {
+            Ok(capturer) => {
+                self.replace_capturer(capturer);
+                tracing::info!(?self.requested_target, "Remote display selection applied");
+            }
+            Err(error) => {
+                self.display_state.write().unwrap().error = Some(format!("Switch display: {error:#}"));
+                tracing::warn!(%error, "Could not switch display; keeping the current capture");
+            }
+        }
+    }
+
     /// Mirror `GfxState::output_suppressed` and act on the edges: suppressed → capture at
     /// 1 fps and stop encoding (frames are still cached); restored → previous fps and an
     /// immediate IDR from the cache (idle-IDR path) plus a keyframe for the next live frame.
@@ -639,12 +723,12 @@ impl MacDisplayUpdates {
         self.suppressed = suppressed;
         if suppressed {
             tracing::info!("Client suppressed output — encoding paused, capture at 1 fps");
-            if let Err(e) = set_fps_with_timeout(&self.capturer, 1).await {
+            if let Err(e) = set_fps_with_timeout(&mut self.capturer, 1).await {
                 tracing::warn!("Failed to lower frame rate for suppressed output: {e}");
             }
         } else {
             tracing::info!(fps = self.last_applied_fps, "Client restored output — resuming with keyframe");
-            if let Err(e) = set_fps_with_timeout(&self.capturer, self.last_applied_fps).await {
+            if let Err(e) = set_fps_with_timeout(&mut self.capturer, self.last_applied_fps).await {
                 tracing::warn!("Failed to restore frame rate after suppressed output: {e}");
             }
             self.keyframe_requested = true;
@@ -660,14 +744,14 @@ impl MacDisplayUpdates {
     /// rebuild).
     /// The new stream starts at `capture_config.frame_rate`; re-apply the live rate
     /// (1 fps while suppressed, else the adaptive `last_applied_fps`).
-    async fn new_capturer(&mut self) -> Result<ScreenCapturer> {
+    async fn new_capturer(&mut self, target: DisplayTarget) -> Result<DesktopCapturer> {
         let audio_tx = self.shared_audio_tx.as_ref().and_then(|shared| shared.lock().unwrap().clone());
-        let capturer = ScreenCapturer::new(
-            self.capture_config.clone(), audio_tx, Arc::clone(&self.stop_requested),
+        let mut capturer = DesktopCapturer::new(
+            self.capture_config.clone(), &target, audio_tx, Arc::clone(&self.stop_requested), false,
         ).await?;
         let fps = if self.suppressed { 1 } else { self.last_applied_fps };
         if fps != self.capture_config.frame_rate {
-            if let Err(e) = set_fps_with_timeout(&capturer, fps).await {
+            if let Err(e) = set_fps_with_timeout(&mut capturer, fps).await {
                 tracing::warn!(fps, "Failed to re-apply frame rate on rebuilt capturer: {e}");
             }
         }
@@ -754,27 +838,23 @@ impl MacDisplayUpdates {
     /// the CG frame produced no output (caller loops), `Some(update)` for a CG frame.
     async fn cg_fallback_update(&mut self) -> Result<Option<DisplayUpdate>> {
         self.idle_frame_count = 0;
-        let fallback = CgFallbackCapturer::new(&self.capture_config);
         loop {
             if self.last_sck_retry.is_none_or(|t| t.elapsed() >= SCK_RETRY_INTERVAL) {
                 tracing::warn!("SCStream stopped — switching to CoreGraphics fallback (lock screen?)");
                 self.last_sck_retry = Some(Instant::now());
-                if let Ok(new_capturer) = self.new_capturer().await {
+                if let Ok(new_capturer) = self.new_capturer(self.capturer.layout.target.clone()).await {
                     tracing::info!("SCStream recovered — switching back from CoreGraphics");
-                    self.capturer = new_capturer;
+                    self.replace_capturer(new_capturer);
                     self.last_sck_retry = None;
                     return Ok(None);
                 }
             }
             // Throttle to the configured fps on both the success and the failure path.
-            tokio::time::sleep(fallback.frame_interval()).await;
-            if let Some(cg_frame) = fallback.capture_frame() {
-                // CoreGraphics stretches into the full frame instead of letterboxing.
-                self.coord_mapper.update_capture_geometry(
-                    None,
-                    macrdp_capture::detect_cg_display_size().ok()
-                        .map(|(w, h)| (w as f64, h as f64)),
-                );
+            tokio::time::sleep(Duration::from_micros(1_000_000 / self.capture_config.frame_rate.max(1) as u64)).await;
+            self.refresh_displays().await;
+            if let Some(cg_frame) = self.capturer.capture_fallback() {
+                self.coord_mapper.update_displays(self.capturer.geometry());
+                if let Some(cursor) = &self.cursor { cursor.set_scale(self.coord_mapper.scale()); }
                 return self.encode_and_send(cg_frame).await;
             }
         }
@@ -844,6 +924,7 @@ impl MacDisplayUpdates {
     /// uncompressed path — switching to NV12 first would rebuild the capturer twice).
     fn wants_nv12(&self) -> bool {
         self.encoder.as_ref().is_some_and(|e| e.supports_pixel_buffer())
+            && !self.capturer.is_composite()
             && !self.mode_444
             && self.gfx_state.lock().unwrap().avc420_supported()
     }
@@ -869,8 +950,8 @@ impl MacDisplayUpdates {
             self.last_frame_cache = None;
             self.cache_unsent = false;
         }
-        match self.new_capturer().await {
-            Ok(c) => self.capturer = c,
+        match self.new_capturer(self.capturer.layout.target.clone()).await {
+            Ok(c) => self.replace_capturer(c),
             Err(e) => {
                 tracing::error!("capturer rebuild failed ({e:#}) — closing stream, CG fallback will retry");
                 self.capturer.close();
@@ -968,7 +1049,7 @@ impl MacDisplayUpdates {
         self.set_encoder_bitrate(decision.bitrate_bps);
 
         if decision.fps != self.last_applied_fps {
-            if let Err(e) = set_fps_with_timeout(&self.capturer, decision.fps).await {
+            if let Err(e) = set_fps_with_timeout(&mut self.capturer, decision.fps).await {
                 tracing::warn!("Failed to update frame rate: {e}");
             } else {
                 self.last_applied_fps = decision.fps;
@@ -1426,6 +1507,44 @@ mod tests {
     use super::{CACHE_FLUSH_RETRY, IDLE_IDR_INTERVAL, flush_backoff, max_pending_acks};
 
     #[tokio::test]
+    #[ignore = "captures real screens; no listener, display-power action or input injection"]
+    async fn active_capture_switches_screens_without_changing_the_client_canvas() {
+        use super::*;
+        assert!(macrdp_capture::check_screen_recording_permission());
+        let displays = macrdp_capture::list_displays().unwrap();
+        let (selection, updates) = tokio::sync::watch::channel(DisplayTarget::Primary);
+        let state = Arc::new(RwLock::new(crate::callbacks::DisplayState {
+            target: DisplayTarget::Primary, applied_target: None, displays: displays.clone(), error: None,
+        }));
+        let mapper = MouseCoordMapper::new(1920, 1080, 640, 480);
+        let mut display = MacDisplay::new(640, 480, true, 5, Quality::Balanced,
+            macrdp_encode::EncoderPreference::Software, false, false, false, None,
+            Arc::new(Mutex::new(GfxState::new(640, 480, false))), mapper.clone(), None, None,
+            Arc::new(AtomicU32::new(5)), Arc::new(tokio::sync::Notify::new()),
+            Arc::new(Mutex::new(DisconnectAction::None)), updates, Arc::clone(&state));
+        // Deliberately skip connection_started: this test must not wake or lock displays.
+        let mut frames = display.updates().await.unwrap();
+        let targets = [DisplayTarget::Primary, DisplayTarget::All,
+            DisplayTarget::Display { uuid: displays.last().unwrap().uuid.clone() }, DisplayTarget::Primary];
+        for target in targets {
+            selection.send_replace(target.clone());
+            let update = tokio::time::timeout(Duration::from_secs(15), frames.next_update()).await.unwrap().unwrap().unwrap();
+            let DisplayUpdate::Bitmap(bitmap) = update else { panic!("expected universal bitmap output"); };
+            assert_eq!((bitmap.width.get(), bitmap.height.get()), (640, 480));
+            let current = state.read().unwrap();
+            assert_eq!(current.applied_target.as_ref(), Some(&target));
+            assert!(current.error.is_none());
+            let layout = macrdp_capture::DesktopLayout::new(displays.clone(), &target, 640, 480).unwrap();
+            for area in layout.areas {
+                let (x, y) = mapper.map((area.rect.x + area.rect.width / 2) as u16,
+                    (area.rect.y + area.rect.height / 2) as u16);
+                assert!((x as f64 - (area.display.x + area.display.width as f64 / 2.0)).abs() < 10.0);
+                assert!((y as f64 - (area.display.y + area.display.height as f64 / 2.0)).abs() < 10.0);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn resolution_changes_apply_exact_size_and_restore_auto_for_reconnect() {
         use super::*;
 
@@ -1452,6 +1571,10 @@ mod tests {
             stop_requested: Arc::new(tokio::sync::Notify::new()),
             disconnect_action: Arc::new(Mutex::new(DisconnectAction::None)),
             session: None,
+            display_target: tokio::sync::watch::channel(DisplayTarget::Primary).1,
+            display_state: Arc::new(RwLock::new(crate::callbacks::DisplayState {
+                target: DisplayTarget::Primary, applied_target: None, displays: vec![], error: None,
+            })),
         };
         display.set_resolution("5120x2880");
         assert_eq!(display.size().await, DesktopSize { width: 5120, height: 2880 });

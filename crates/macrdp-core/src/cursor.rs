@@ -6,7 +6,7 @@
 
 use ironrdp_server::RGBAPointer;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -49,6 +49,7 @@ fn pointer_hash(p: &RGBAPointer, scale: f64) -> u64 {
 pub struct CursorWatcher {
     rx: mpsc::Receiver<RGBAPointer>,
     stop: Arc<AtomicBool>,
+    scale: Arc<AtomicU64>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -59,6 +60,8 @@ impl CursorWatcher {
         let (tx, rx) = mpsc::channel(1);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_t = Arc::clone(&stop);
+        let scale = Arc::new(AtomicU64::new(scale.to_bits()));
+        let scale_t = Arc::clone(&scale);
         let thread = std::thread::Builder::new()
             .name("cursor-watch".into())
             .spawn(move || {
@@ -67,6 +70,7 @@ impl CursorWatcher {
                 // hidden cursor) just skips this poll.
                 while !stop_t.load(Ordering::Relaxed) && !tx.is_closed() {
                     // AppKit autoreleases the image/rep objects; drain them every poll.
+                    let scale = f64::from_bits(scale_t.load(Ordering::Relaxed));
                     let ptr = objc2::rc::autoreleasepool(|_| grab_system_cursor(scale, max_size));
                     if let Some(ptr) = ptr {
                         let h = pointer_hash(&ptr, scale);
@@ -84,7 +88,11 @@ impl CursorWatcher {
                 }
             })
             .expect("spawn cursor-watch thread");
-        Self { rx, stop, thread: Some(thread) }
+        Self { rx, stop, scale, thread: Some(thread) }
+    }
+
+    pub fn set_scale(&self, scale: f64) {
+        self.scale.store(scale.to_bits(), Ordering::Relaxed);
     }
 
     /// Next changed pointer; `None` once the poller has exited.

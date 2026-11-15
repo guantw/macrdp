@@ -22,6 +22,7 @@ A native RDP server for macOS. Remote into your Mac from Windows, Linux, iOS, or
 - **High fidelity color** — AVC444 mode for pixel-perfect color reproduction (RDP 10)
 - **Full keyboard & mouse** — complete input injection with 104-key mapping, numpad, modifiers, scroll
 - **HiDPI / Retina support** — capture at 2x/3x resolution for sharp 4K remote display
+- **Multiple displays** — switch the captured display during a session or view every display in its desktop position
 - **Configurable** — resolution, frame rate, bitrate, encoder, quality presets, all via simple TOML config
 - **Secure** — NLA/CredSSP authentication with auto-generated TLS certificates
 - **Lock screen capture** — automatic CoreGraphics fallback when the screen is locked
@@ -95,6 +96,16 @@ Config search order:
 Generated TLS certificates default to `tls/` inside the selected config directory. When no config file is found, the user config directory is used (`~/Library/Application Support/macrdp` on macOS), rather than the application's launch working directory.
 
 GUI settings are stored separately in `~/.macrdp/config-ui.toml`.
+
+### Remote displays
+
+The Display settings and menu-bar popover offer a remote display selector: follow the primary display, select a display, or show all displays. Saving applies to the active connection and persists the startup default. The original remote keys `Ctrl + Alt + Shift + 1…9` select displays in list order; `Ctrl + Alt + Shift + 0` shows all. Shortcuts change the running selection without overwriting the saved default and are disabled while the mapping editor records input.
+
+All displays are composed into one RDP canvas, preserving their relative positions and gaps. This uses ordinary RDP image transport without requiring a client multi-monitor extension; it does not create separate client windows. Switching preserves the negotiated canvas size and fits the image with letterboxing. New Auto connections calculate size from the selected displays before the existing client resolution negotiation. Multiple displays require additional composition work and bandwidth.
+
+Selections use stable display UUIDs. A disconnected selection falls back to the primary display and is restored when reconnected. Capture and mouse input share the same layout, including negative coordinates for displays left of or above the primary. Switching does not change macOS mirroring, display modes or window positions.
+
+### Keyboard mappings
 
 Add, edit, or delete mappings on the main window's Key Mapping page. Click either side to record a key or chord, or use the searchable picker for special keys and modifiers. Release a key to finish, press Escape to cancel, or Tab to leave; switching windows or leaving the page stops recording. Remote source recording captures input before mapping and does not inject it. Saving applies to the current connection without restarting or reconnecting, and saved rules are restored when the app restarts.
 

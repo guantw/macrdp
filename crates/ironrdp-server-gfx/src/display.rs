@@ -330,6 +330,10 @@ pub trait RdpServerDisplayUpdates {
 /// ```
 #[async_trait::async_trait]
 pub trait RdpServerDisplay: Send {
+    /// Refresh source metadata before negotiating a new connection.
+    /// This must not start capture or alter the local desktop configuration.
+    fn prepare_connection(&mut self) {}
+
     /// This method should return the current size of the display.
     /// Currently, there is no way for the client to negotiate resolution,
     /// so the size returned by this method will be enforced.

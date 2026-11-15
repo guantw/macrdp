@@ -18,6 +18,7 @@ import { api } from "../lib/ipc";
 import { formatBytes, formatDuration } from "../lib/format";
 import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
+import { DisplaySelector } from "../components/DisplaySelector";
 
 const statusDotColor: Record<string, string> = {
   running: "bg-green",
@@ -167,6 +168,8 @@ function Popover() {
             </div>
           ))}
         </dl>
+
+        <DisplaySelector />
 
         {/* Connection list */}
         <div>

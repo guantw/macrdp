@@ -13,6 +13,9 @@ use screencapturekit::stream::configuration::{AudioChannelCount, AudioSampleRate
 use screencapturekit::stream::delegate_trait::SCStreamDelegateTrait;
 use tokio::sync::{mpsc, Notify};
 
+mod desktop;
+pub use desktop::{list_displays, DesktopCapturer, DesktopLayout, DisplayGeometry, DisplayInfo, DisplayTarget};
+
 /// Check if Screen Recording permission is granted (no prompt)
 pub fn check_screen_recording_permission() -> bool {
     ScreenCaptureAccess.preflight()
@@ -178,11 +181,11 @@ fn shareable_content() -> Result<SCShareableContent> {
     .context("Failed to query shareable content")
 }
 
-async fn query_display() -> Result<Option<SCDisplay>> {
-    tokio::task::spawn_blocking(|| {
+async fn query_display(display_id: Option<u32>) -> Result<Option<SCDisplay>> {
+    tokio::task::spawn_blocking(move || {
         let content = shareable_content()?;
-        let main_id = core_graphics::display::CGDisplay::main().id;
-        Ok(content.displays().into_iter().find(|display| display.display_id() == main_id))
+        let id = display_id.unwrap_or_else(|| core_graphics::display::CGDisplay::main().id);
+        Ok(content.displays().into_iter().find(|display| display.display_id() == id))
     }).await?
 }
 
@@ -724,7 +727,7 @@ impl ScreenCapturer {
         audio_tx: Option<mpsc::Sender<AudioFrame>>,
         stop_requested: Arc<Notify>,
     ) -> Result<Self> {
-        let display = query_display().await?.context("No display found")?;
+        let display = query_display(None).await?.context("No display found")?;
         Self::for_display(config, audio_tx, stop_requested, display).await
     }
 
@@ -736,7 +739,7 @@ impl ScreenCapturer {
         audio_tx: Option<mpsc::Sender<AudioFrame>>,
         stop_requested: Arc<Notify>,
     ) -> Result<Self> {
-        let display = wait_for_display(query_display, std::time::Duration::from_secs(5)).await?;
+        let display = wait_for_display(|| query_display(None), std::time::Duration::from_secs(5)).await?;
         Self::for_display(config, audio_tx, stop_requested, display).await
     }
 
@@ -767,8 +770,8 @@ impl ScreenCapturer {
 
         // Only ask SCK to rescale when the requested size differs from the display's
         // physical pixel size — otherwise it is a pointless GPU resample pass.
-        let needs_scale = detect_display_pixel_size()
-            .map(|(w, h)| actual_width != w || actual_height != h)
+        let needs_scale = core_graphics::display::CGDisplay::new(display.display_id()).display_mode()
+            .map(|mode| actual_width as u64 != mode.pixel_width() || actual_height as u64 != mode.pixel_height())
             // This is only a resampling optimization, not a capture prerequisite.
             .unwrap_or(true);
 

@@ -66,6 +66,7 @@ export interface UiConfig {
   username: string;
   password: string;
   resolution: string;
+  display_target: DisplayTarget;
   show_cursor: boolean;
   log_level: string;
   theme: string;
@@ -73,6 +74,27 @@ export interface UiConfig {
   tls_cert_path: string;
   tls_key_path: string;
   keyboard_mappings: KeyMapping[];
+}
+
+export type DisplayTarget = { mode: "primary" } | { mode: "all" } | { mode: "display"; uuid: string };
+
+export interface DisplayInfo {
+  id: number;
+  uuid: string;
+  primary: boolean;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  pixel_width: number;
+  pixel_height: number;
+}
+
+export interface DisplayState {
+  target: DisplayTarget;
+  applied_target: DisplayTarget | null;
+  displays: DisplayInfo[];
+  error: string | null;
 }
 
 export type KeyModifier = "shift" | "control" | "alt" | "meta";

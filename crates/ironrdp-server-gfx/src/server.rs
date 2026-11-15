@@ -382,6 +382,8 @@ impl RdpServer {
             gs.resolution.take()
         };
 
+        self.display.lock().await.prepare_connection();
+
         // Apply hot-updated resolution for this new connection
         if let Some(ref res) = pending_resolution {
             info!(%res, "Applying hot-updated resolution for new connection");
