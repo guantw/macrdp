@@ -285,6 +285,9 @@ impl core::fmt::Debug for BitmapUpdate {
 /// See [`RdpServerDisplay`] example.
 #[async_trait::async_trait]
 pub trait RdpServerDisplayUpdates {
+    /// Return `Ok(None)` at end of stream or an error when this connection's
+    /// display can no longer supply updates. Handle transient skips in the source.
+    ///
     /// # Cancel safety
     ///
     /// This method MUST be cancellation safe because it is used in a

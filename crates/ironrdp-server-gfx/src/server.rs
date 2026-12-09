@@ -693,20 +693,17 @@ impl RdpServer {
         let (tx, mut rx) = mpsc::channel(1);
         let prepare = async move {
             while let Ok(slot) = tx.reserve().await {
-                match display_updates.next_update().await {
-                    Ok(Some(update)) => {
-                        let resize = matches!(&update, DisplayUpdate::Resize(_));
-                        slot.send(update);
-                        // Reactivation creates a new display stream. Do not prepare
-                        // output against the old surface after the resize boundary.
-                        if resize {
-                            break;
-                        }
-                    }
-                    Ok(None) => break,
-                    Err(error) => warn!(error = format!("{error:#}"), "next_update failed"),
+                let Some(update) = display_updates.next_update().await.context("display update stream failed")? else {
+                    break;
+                };
+                let resize = matches!(&update, DisplayUpdate::Resize(_));
+                slot.send(update);
+                // Reactivation creates a new stream for the resized surface.
+                if resize {
+                    break;
                 }
             }
+            Ok::<(), anyhow::Error>(())
         };
         let send = async move {
             let mut buffer = vec![0u8; 4096];
@@ -732,7 +729,7 @@ impl RdpServer {
         tokio::select! {
             biased;
             // End of input still drains the queued update (including Resize).
-            () = &mut prepare => send.await,
+            result = &mut prepare => { result?; send.await }
             result = &mut send => result,
         }
     }

@@ -33,6 +33,7 @@ struct Observations {
     live_displays: AtomicUsize,
     keys: AtomicUsize,
     fail_next_display: AtomicBool,
+    end_display: tokio::sync::Notify,
     sessions_started: AtomicUsize,
     sessions_finished: AtomicUsize,
     keys_held: AtomicBool,
@@ -125,7 +126,10 @@ impl Drop for TestUpdates {
 impl RdpServerDisplayUpdates for TestUpdates {
     async fn next_update(&mut self) -> Result<Option<DisplayUpdate>> {
         if std::mem::replace(&mut self.sent, true) {
-            self.refresh.changed().await?;
+            tokio::select! {
+                result = self.refresh.changed() => result?,
+                _ = self.observations.end_display.notified() => anyhow::bail!("display source closed"),
+            }
         }
         Ok(Some(DisplayUpdate::Bitmap(BitmapUpdate {
             x: 0,
@@ -509,6 +513,14 @@ async fn authenticated_sessions_deliver_frames_and_input_and_survive_failed_reco
                         .unwrap();
                     while observations.keys.load(Ordering::SeqCst) == keys_before {
                         tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    if successful_connections == 1 {
+                        // Keep the peer open. A terminal display error must release this session
+                        // (including the held key) so the following client can connect.
+                        observations.end_display.notify_one();
+                        tokio::time::timeout(Duration::from_secs(3), async {
+                            while framed.read_pdu().await.is_ok() {}
+                        }).await.expect("failed display kept the client connected");
                     }
                     if successful_connections == 4 {
                         // Match the core's stop-service path: cancel the server future
