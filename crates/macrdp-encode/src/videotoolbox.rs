@@ -8,7 +8,7 @@ use bytes::Bytes;
 use std::ffi::c_void;
 use std::sync::Arc;
 
-use crate::color_convert::VImageConverter;
+use crate::color_convert::{check_bgra_rows, VImageConverter};
 use crate::{warn_limited, Avc444EncodedFrame, EncodedFrame, VideoEncoder, LIMITED_RANGE};
 
 // --- FFI declarations ---
@@ -442,8 +442,6 @@ pub struct VtEncoder {
     short_window: bool,
     /// vImage SIMD converter for BGRA→NV12 acceleration.
     vimage: Option<VImageConverter>,
-    nv12_y_buf: Vec<u8>,
-    nv12_uv_buf: Vec<u8>,
 }
 
 // VTCompressionSession is thread-safe per Apple docs
@@ -474,9 +472,6 @@ impl VtEncoder {
             .map_err(|e| tracing::warn!("vImage init failed: {e}"))
             .ok();
 
-        let nv12_y_buf = vec![0u8; (width * height) as usize];
-        let nv12_uv_buf = vec![0u8; (width * height / 2) as usize];
-
         tracing::info!(
             width, height, fps, mode_444, profile,
             bitrate_mbps = bitrate as f64 / 1_000_000.0,
@@ -500,8 +495,6 @@ impl VtEncoder {
             consecutive_drops: 0,
             short_window: false,
             vimage,
-            nv12_y_buf,
-            nv12_uv_buf,
         })
     }
 
@@ -870,7 +863,7 @@ impl VtEncoder {
     /// otherwise), then odd edge column/row via scalar so any frame size encodes.
     #[allow(clippy::too_many_arguments)]
     fn create_nv12_vimage(
-        &mut self,
+        &self,
         session: VTCompressionSessionRef,
         enc_w: u32, enc_h: u32,
         data: &[u8], src_w: u32, src_h: u32, stride: usize,
@@ -878,36 +871,22 @@ impl VtEncoder {
         let sw = src_w.min(enc_w) as usize;
         let sh = src_h.min(enc_h) as usize;
         let (w, h) = (sw & !1, sh & !1); // even interior
-        let y_size = w * h;
-        let uv_size = w * h / 2;
-
-        // SIMD convert the interior into scratch planes (vImage needs even dims, tight rows)
-        let mut use_vimage = false;
-        if let (Some(vimage), true) = (&self.vimage, w > 0 && h > 0) {
-            if self.nv12_y_buf.len() < y_size { self.nv12_y_buf.resize(y_size, 0); }
-            if self.nv12_uv_buf.len() < uv_size { self.nv12_uv_buf.resize(uv_size, 0); }
-            match vimage.bgra_to_nv12(data, w as u32, h as u32, stride,
-                                      &mut self.nv12_y_buf[..y_size], &mut self.nv12_uv_buf[..uv_size]) {
-                Ok(()) => use_vimage = true,
-                Err(e) => warn_limited!("vImage bgra_to_nv12 failed ({e}), using scalar path"),
-            }
-        }
-
+        check_bgra_rows(data, sw, sh, stride).map_err(anyhow::Error::msg)?;
         unsafe {
             let (pb, y_base, y_bpr, uv_base, uv_bpr) = Self::lock_pool_nv12(session)?;
             // Pool buffers rotate and are recycled, so the align16 padding holds whatever the
             // previous user left there. Neutralise it (Y=0, UV=128) whenever the source is
             // smaller than the session; the area is at most 15 rows + 15 columns.
             Self::fill_nv12_padding(y_base, y_bpr, uv_base, uv_bpr, enc_w as usize, enc_h as usize, sw, sh);
-            if use_vimage {
-                for row in 0..h {
-                    std::ptr::copy_nonoverlapping(self.nv12_y_buf[row * w..].as_ptr(), y_base.add(row * y_bpr), w);
+            if w > 0 && h > 0 {
+                let converted = self.vimage.as_ref().is_some_and(|vimage| {
+                    vimage.bgra_to_nv12_strided(data, w, h, stride, (y_base, y_bpr), (uv_base, uv_bpr))
+                        .inspect_err(|e| warn_limited!("vImage bgra_to_nv12 failed ({e}), using scalar path"))
+                        .is_ok()
+                });
+                if !converted {
+                    Self::nv12_scalar_interior(y_base, y_bpr, uv_base, uv_bpr, data, sw, sh, stride);
                 }
-                for row in 0..h / 2 {
-                    std::ptr::copy_nonoverlapping(self.nv12_uv_buf[row * w..].as_ptr(), uv_base.add(row * uv_bpr), w);
-                }
-            } else {
-                Self::nv12_scalar_interior(y_base, y_bpr, uv_base, uv_bpr, data, sw, sh, stride);
             }
             Self::fill_odd_edges(y_base, y_bpr, uv_base, uv_bpr, data, sw, sh, stride);
             CVPixelBufferUnlockBaseAddress(pb, 0);

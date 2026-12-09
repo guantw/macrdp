@@ -8,6 +8,17 @@ use std::ffi::c_void;
 
 use crate::LIMITED_RANGE;
 
+pub(crate) fn check_bgra_rows(data: &[u8], width: usize, height: usize, stride: usize) -> Result<(), String> {
+    let active = width * 4;
+    if height > 0 && width > 0 {
+        let required = (height - 1).saturating_mul(stride).saturating_add(active);
+        if stride < active || data.len() < required {
+            return Err(format!("BGRA buffer cannot hold {height} rows of {active} bytes at stride {stride}"));
+        }
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // FFI types — matching Apple's vImage_Types.h definitions exactly
 // ---------------------------------------------------------------------------
@@ -300,34 +311,34 @@ impl VImageConverter {
         y_out: &mut [u8],
         uv_out: &mut [u8],
     ) -> Result<(), String> {
-        let w = width as usize;
-        let h = height as usize;
-        let y_size = w * h;
-        let uv_size = w * (h / 2); // interleaved CbCr: (w/2) samples * 2 bytes = w bytes per row, h/2 rows
+        let (w, h) = (width as usize, height as usize);
+        if w == 0 || h == 0 || !w.is_multiple_of(2) || !h.is_multiple_of(2) {
+            return Err(format!("width ({w}) and height ({h}) must be positive and even"));
+        }
+        check_bgra_rows(bgra, w, h, stride)?;
+        if y_out.len() < w * h || uv_out.len() < w * (h / 2) {
+            return Err(format!("NV12 output buffers too small for {w}x{h}"));
+        }
+        unsafe {
+            self.bgra_to_nv12_strided(bgra, w, h, stride, (y_out.as_mut_ptr(), w), (uv_out.as_mut_ptr(), w))
+        }
+    }
 
-        if !w.is_multiple_of(2) || !h.is_multiple_of(2) {
-            return Err(format!("width ({w}) and height ({h}) must both be even"));
-        }
-        if bgra.len() < (h - 1) * stride + w * 4 {
-            return Err(format!(
-                "BGRA buffer too small: need at least {} bytes, got {}",
-                (h - 1) * stride + w * 4,
-                bgra.len()
-            ));
-        }
-        if y_out.len() < y_size {
-            return Err(format!(
-                "Y output buffer too small: need {y_size}, got {}",
-                y_out.len()
-            ));
-        }
-        if uv_out.len() < uv_size {
-            return Err(format!(
-                "UV output buffer too small: need {uv_size}, got {}",
-                uv_out.len()
-            ));
-        }
-
+    /// Convert directly into NV12 planes, including pixel buffers with padded rows.
+    ///
+    /// # Safety
+    /// Dimensions must be positive and even. The source must cover the requested rows.
+    /// Each destination must be writable for `w` bytes per row at its own stride
+    /// (h rows for luma and h/2 for chroma), and the three buffers must not overlap.
+    pub(crate) unsafe fn bgra_to_nv12_strided(
+        &self,
+        bgra: &[u8],
+        w: usize,
+        h: usize,
+        stride: usize,
+        (y_out, y_stride): (*mut u8, usize),
+        (uv_out, uv_stride): (*mut u8, usize),
+    ) -> Result<(), String> {
         let permute_map: [u8; 4] = [3, 2, 1, 0];
 
         let src_buf = VImageBuffer {
@@ -338,16 +349,16 @@ impl VImageConverter {
         };
 
         let y_buf = VImageBuffer {
-            data: y_out.as_mut_ptr() as *mut c_void,
+            data: y_out.cast(),
             height: h,
             width: w,
-            row_bytes: w,
+            row_bytes: y_stride,
         };
         let cbcr_buf = VImageBuffer {
-            data: uv_out.as_mut_ptr() as *mut c_void,
+            data: uv_out.cast(),
             height: h / 2,
             width: w / 2,
-            row_bytes: w, // interleaved CbCr: 2 bytes per sample, w/2 samples = w bytes per row
+            row_bytes: uv_stride,
         };
 
         let err = unsafe {
@@ -457,6 +468,20 @@ mod tests {
         converter
             .bgra_to_nv12(&bgra, w, h, stride, &mut y_out, &mut uv_out)
             .expect("bgra_to_nv12 failed");
+
+        let (y_pitch, uv_pitch) = (w as usize + 16, w as usize + 32);
+        let mut padded_y = vec![0xab; y_pitch * h as usize];
+        let mut padded_uv = vec![0xab; uv_pitch * (h as usize / 2)];
+        unsafe {
+            converter.bgra_to_nv12_strided(&bgra, w as usize, h as usize, stride,
+                (padded_y.as_mut_ptr(), y_pitch), (padded_uv.as_mut_ptr(), uv_pitch)).unwrap();
+        }
+        for (padded, pitch, packed) in [(padded_y, y_pitch, &y_out), (padded_uv, uv_pitch, &uv_out)] {
+            for (row, expected) in padded.chunks_exact(pitch).zip(packed.chunks_exact(w as usize)) {
+                assert_eq!(&row[..w as usize], expected);
+                assert!(row[w as usize..].iter().all(|&v| v == 0xab));
+            }
+        }
 
         // Uniform gray must match the scalar reference (same range) within rounding
         let exp_y = crate::bt601_y(128, 128, 128) as i32;
