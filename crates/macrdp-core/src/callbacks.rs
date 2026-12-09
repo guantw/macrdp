@@ -33,6 +33,8 @@ pub struct Metrics {
     pub timestamp: u64,
     /// Time spent encoding the last frame (milliseconds)
     pub encode_ms: f64,
+    /// Mean duration of successful frame encodes in the last reporting interval (milliseconds).
+    pub avg_encode_ms: Option<f64>,
     /// Estimated network-only latency: rtt_ms minus encode_ms (milliseconds)
     pub net_ms: f64,
     /// Byte size of the last encoded frame

@@ -1,7 +1,7 @@
 import { useId } from "react";
 
 interface AreaChartProps {
-  data: number[];
+  data: (number | null)[];
   color: string;
   height?: number;
   maxValue?: number;
@@ -13,18 +13,26 @@ export function AreaChart({ data, color, height = 60, maxValue }: AreaChartProps
 
   if (data.length === 0) return null;
 
-  const max = maxValue ?? Math.max(...data, 1);
+  const max = maxValue ?? Math.max(...data.map(v => v ?? 0), 1);
   const len = data.length;
 
-  // Build points: x in [0, 100], y in [0, 100] (0 = top)
-  const points = data.map((v, i) => {
+  const segments: { path: string; start: number; end: number }[] = [];
+  data.forEach((v, i) => {
+    if (v === null) return;
     const x = len === 1 ? 50 : (i / (len - 1)) * 100;
     const y = 100 - (v / max) * 100;
-    return { x, y };
+    if (i === 0 || data[i - 1] === null) {
+      // A zero-length stroke also renders an isolated sample between idle intervals.
+      segments.push({ path: `M${x},${y} l0,0`, start: x, end: x });
+    } else {
+      const segment = segments[segments.length - 1];
+      segment.path += ` L${x},${y}`;
+      segment.end = x;
+    }
   });
 
-  const linePath = points.map((p, i) => `${i === 0 ? "M" : "L"}${p.x},${p.y}`).join(" ");
-  const areaPath = `${linePath} L100,100 L0,100 Z`;
+  const linePath = segments.map(s => s.path).join(" ");
+  const areaPath = segments.map(s => `${s.path} L${len === 1 ? 100 : s.end},100 L${len === 1 ? 0 : s.start},100 Z`).join(" ");
 
   return (
     <svg
@@ -41,7 +49,7 @@ export function AreaChart({ data, color, height = 60, maxValue }: AreaChartProps
         </linearGradient>
       </defs>
       <path d={areaPath} fill={`url(#${gradientId})`} />
-      <path d={linePath} stroke={color} strokeWidth="1.5" fill="none" vectorEffect="non-scaling-stroke" />
+      <path d={linePath} stroke={color} strokeWidth="1.5" strokeLinecap="round" fill="none" vectorEffect="non-scaling-stroke" />
     </svg>
   );
 }

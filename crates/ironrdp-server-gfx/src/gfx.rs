@@ -247,6 +247,10 @@ pub struct GfxState {
     pub rtt_ewma_ms: f64,
     /// Last frame encode time in ms
     pub last_encode_ms: f64,
+    /// Mean per encoded frame in the last metrics interval; None when no frame was encoded.
+    pub avg_encode_ms: Option<f64>,
+    encode_ms_since_sample: f64,
+    encodes_since_sample: u32,
     /// Last frame size in bytes
     pub last_frame_bytes: u32,
     /// Total bytes sent
@@ -308,6 +312,9 @@ impl GfxState {
             frame_send_times: [None; SEND_TIME_SLOTS],
             rtt_ewma_ms: 0.0,
             last_encode_ms: 0.0,
+            avg_encode_ms: None,
+            encode_ms_since_sample: 0.0,
+            encodes_since_sample: 0,
             last_frame_bytes: 0,
             total_bytes_sent: 0,
             output_fps: 0,
@@ -334,6 +341,19 @@ impl GfxState {
     /// Called only after all bytes of a display frame have been written successfully.
     pub fn record_frame_sent(&mut self) {
         self.frames_since_sample += 1;
+    }
+
+    pub fn record_encode_duration(&mut self, ms: f64) {
+        self.encode_ms_since_sample += ms;
+        self.encodes_since_sample += 1;
+    }
+
+    pub fn sample_encode_ms(&mut self) -> Option<f64> {
+        self.avg_encode_ms = (self.encodes_since_sample > 0)
+            .then(|| self.encode_ms_since_sample / f64::from(self.encodes_since_sample));
+        self.encodes_since_sample = 0;
+        self.encode_ms_since_sample = 0.0;
+        self.avg_encode_ms
     }
 
     /// Sample on the metrics ticker using its actual elapsed time.
@@ -461,6 +481,9 @@ impl GfxState {
         // so a reconnect neither loses sent frames nor shortens the denominator.
         fresh.frames_since_sample = self.frames_since_sample;
         fresh.fps_sample_at = self.fps_sample_at;
+        fresh.encode_ms_since_sample = self.encode_ms_since_sample;
+        fresh.encodes_since_sample = self.encodes_since_sample;
+        fresh.avg_encode_ms = self.avg_encode_ms;
         *self = fresh;
     }
 
@@ -1293,6 +1316,17 @@ mod tests {
         s.record_frame_sent();
         assert_eq!(s.sample_output_fps(start + std::time::Duration::from_secs(4)), 2);
         assert_eq!(s.sample_output_fps(start + std::time::Duration::from_secs(5)), 0);
+    }
+
+    #[test]
+    fn encode_sample_averages_frames_and_expires_when_idle() {
+        let mut s = GfxState::new(800, 600, false);
+        s.record_encode_duration(20.0);
+        s.reset_session();
+        s.record_encode_duration(4.0);
+        assert_eq!(s.sample_encode_ms(), Some(12.0));
+        s.record_frame_sent(); // An uncompressed update has no encoder sample.
+        assert_eq!(s.sample_encode_ms(), None);
     }
 
     #[test]

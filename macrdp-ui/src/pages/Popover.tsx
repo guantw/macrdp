@@ -58,7 +58,7 @@ function Popover() {
     { label: "FPS", value: metricsAvailable ? metrics.fps.toFixed(0) : "--" },
     { label: "Mbps", value: metricsAvailable ? (metrics.bitrate_kbps / 1000).toFixed(1) : "--" },
     { label: "RTT (ms)", value: metricsAvailable ? metrics.latency_ms.toFixed(1) : "--" },
-    { label: "编码 (ms)", value: metricsAvailable ? metrics.encode_ms.toFixed(1) : "--" },
+    { label: "编码 (ms)", value: metricsAvailable ? metrics.avg_encode_ms?.toFixed(1) ?? "--" : "--" },
     { label: "网络 (ms)", value: metricsAvailable ? metrics.net_ms.toFixed(1) : "--" },
     { label: "流量", value: metricsAvailable ? formatBytes(metrics.bytes_sent) : "--" },
   ];

@@ -20,11 +20,10 @@ function Dashboard() {
 
   const metricsAvailable = status.state === "running" && metrics && !stale;
   const bitrateHistory = useMetricHistory(
-    metricsAvailable ? metrics.bitrate_kbps / 1000 : null
+    metricsAvailable ? metrics.bitrate_kbps / 1000 : undefined
   );
-  const encodeHistory = useMetricHistory(
-    metricsAvailable ? metrics.encode_ms : null
-  );
+  const avgEncodeMs = metricsAvailable ? metrics.avg_encode_ms : undefined;
+  const encodeHistory = useMetricHistory(avgEncodeMs, metrics?.timestamp);
   const port = config?.port ?? 3389;
 
   useEffect(() => {
@@ -53,10 +52,6 @@ function Dashboard() {
     ? (bitrateHistory.reduce((a, b) => a + b, 0) / bitrateHistory.length).toFixed(1)
     : null;
 
-  const avgEncode = !chartsEmpty && encodeHistory.length > 0
-    ? (encodeHistory.reduce((a, b) => a + b, 0) / encodeHistory.length).toFixed(1)
-    : null;
-
   return (
     <div className="flex flex-col gap-3 p-4 overflow-y-auto">
       <StatusBar
@@ -80,9 +75,9 @@ function Dashboard() {
 
         <ChartPanel
           title="编码延迟 (ms)"
-          value={avgEncode != null ? `${avgEncode} ms` : undefined}
+          value={avgEncodeMs != null ? `${avgEncodeMs.toFixed(1)} ms` : undefined}
           valueColor="var(--color-orange)"
-          empty={chartsEmpty}
+          empty={!metricsAvailable || !encodeHistory.some(ms => ms !== null)}
           emptyText="等待数据..."
         >
           <AreaChart data={encodeHistory} color="var(--color-orange)" />
@@ -102,7 +97,7 @@ function Dashboard() {
           formatter={(v) => (v / 1000).toFixed(1)}
         />
         <MetricCard
-          value={metricsAvailable ? metrics.encode_ms : null}
+          value={avgEncodeMs ?? null}
           label="ms 编码"
           color="orange"
           formatter={(v) => v.toFixed(1)}

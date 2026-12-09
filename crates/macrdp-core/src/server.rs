@@ -125,6 +125,7 @@ impl ServerHandle {
                 .unwrap_or_default()
                 .as_secs(),
             encode_ms: gfx.last_encode_ms,
+            avg_encode_ms: gfx.avg_encode_ms,
             net_ms,
             last_frame_bytes: gfx.last_frame_bytes,
             network_quality: gfx.network_quality,
@@ -431,13 +432,14 @@ async fn start_server_inner(
                 handler_for_metrics.on_metrics(Metrics::default());
                 break;
             }
-            let (fps, rtt_ms, bytes_sent, encode_ms, last_frame_bytes, network_quality, pending_acks) = {
+            let (fps, rtt_ms, bytes_sent, encode_ms, avg_encode_ms, last_frame_bytes, network_quality, pending_acks) = {
                 let mut gfx = metrics_gfx.lock().unwrap();
                 (
                     gfx.sample_output_fps(Instant::now()),
                     gfx.rtt_ewma_ms,
                     gfx.total_bytes_sent,
                     gfx.last_encode_ms,
+                    gfx.sample_encode_ms(),
                     gfx.last_frame_bytes,
                     gfx.network_quality,
                     gfx.pending_acks,
@@ -458,6 +460,7 @@ async fn start_server_inner(
                 bytes_sent,
                 timestamp,
                 encode_ms,
+                avg_encode_ms,
                 net_ms,
                 last_frame_bytes,
                 network_quality,

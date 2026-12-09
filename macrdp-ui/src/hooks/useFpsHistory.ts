@@ -1,11 +1,12 @@
 import { useRef, useState, useEffect } from "react";
 
-export function useMetricHistory(currentValue: number | null, maxPoints = 60): number[] {
-  const bufferRef = useRef<number[]>([]);
+// An unavailable metrics stream clears its history. A null sample leaves a gap.
+export function useMetricHistory<T extends number | null>(currentValue: T | undefined, sampleTimestamp?: number): T[] {
+  const bufferRef = useRef<T[]>([]);
   const [, setTick] = useState(0);
 
   useEffect(() => {
-    if (currentValue === null) {
+    if (currentValue === undefined) {
       if (bufferRef.current.length > 0) {
         bufferRef.current = [];
         setTick(t => t + 1);
@@ -14,9 +15,9 @@ export function useMetricHistory(currentValue: number | null, maxPoints = 60): n
     }
     const buf = bufferRef.current;
     buf.push(currentValue);
-    if (buf.length > maxPoints) buf.shift();
+    if (buf.length > 60) buf.shift();
     setTick(t => t + 1);
-  }, [currentValue, maxPoints]);
+  }, [currentValue, sampleTimestamp]);
 
   return bufferRef.current;
 }

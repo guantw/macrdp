@@ -13,6 +13,7 @@ export interface Metrics {
   timestamp: number;
   // New fields
   encode_ms: number;
+  avg_encode_ms: number | null;
   net_ms: number;
   last_frame_bytes: number;
   network_quality: number;

@@ -1022,6 +1022,7 @@ impl MacDisplayUpdates {
         match result {
             Ok(encoded) if !encoded.data.is_empty() => {
                 let encode_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                self.gfx_state.lock().unwrap().record_encode_duration(encode_ms);
                 tracing::debug!(
                     h264_bytes = encoded.data.len(),
                     is_keyframe = encoded.is_keyframe,
@@ -1309,6 +1310,7 @@ impl MacDisplayUpdates {
                             );
                             {
                                 let mut st = self.gfx_state.lock().unwrap();
+                                st.record_encode_duration(encode_ms);
                                 st.last_encode_ms = encode_ms;
                                 st.last_frame_bytes = total_bytes as u32;
                             }
@@ -1378,6 +1380,7 @@ impl MacDisplayUpdates {
                         );
                         {
                             let mut st = self.gfx_state.lock().unwrap();
+                            st.record_encode_duration(encode_ms);
                             st.last_encode_ms = encode_ms;
                             st.last_frame_bytes = encoded.data.len() as u32;
                         }
