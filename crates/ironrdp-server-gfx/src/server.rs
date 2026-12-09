@@ -30,6 +30,7 @@ use tokio_rustls::TlsAcceptor;
 use tracing::{debug, error, info, trace, warn};
 use {ironrdp_dvc as dvc, ironrdp_rdpsnd as rdpsnd};
 
+use crate::audio_input::AudioInputDvc;
 use crate::clipboard::CliprdrServerFactory;
 use crate::display::{DisplayUpdate, RdpServerDisplay, RdpServerDisplayUpdates};
 use crate::encoder::{UpdateEncoder, UpdateEncoderCodecs};
@@ -315,7 +316,7 @@ impl RdpServer {
         &self.ev_sender
     }
 
-    fn attach_channels(&mut self, acceptor: &mut Acceptor) {
+    fn attach_channels(&mut self, acceptor: &mut Acceptor, stream: &TcpStream) {
         if let Some(cliprdr_factory) = self.cliprdr_factory.as_deref() {
             let backend = cliprdr_factory.build_cliprdr_backend();
 
@@ -344,7 +345,15 @@ impl RdpServer {
             debug!("GFX channel registered");
         }
 
-        acceptor.attach_static_channel(dvc);
+        if let Some(input) = self.sound_factory.as_ref().and_then(|f| f.build_audio_input()) {
+            let peer = socket2::SockRef::from(stream)
+                .try_clone()
+                .inspect_err(|error| warn!(%error, "Could not monitor the remote microphone connection"))
+                .ok();
+            acceptor.attach_static_channel(AudioInputDvc::new(dvc, input, peer));
+        } else {
+            acceptor.attach_static_channel(dvc);
+        }
     }
 
     pub async fn run_connection(&mut self, stream: TcpStream) -> Result<()> {
@@ -356,6 +365,12 @@ impl RdpServer {
     /// Finish cleanup after a connection ends or the owner cancels `run()`.
     /// The connection future must be dropped before calling this method.
     pub async fn finish_connection(&self) {
+        if let Some(audio) = self.static_channels
+            .get_by_type::<AudioInputDvc>()
+            .and_then(|channel| channel.channel_processor_downcast_ref::<AudioInputDvc>())
+        {
+            audio.close_input();
+        }
         self.release_inputs().await;
         self.display.lock().await.connection_closed().await;
     }
@@ -371,8 +386,6 @@ impl RdpServer {
         if let Err(e) = stream.set_nodelay(true) {
             warn!("Failed to set TCP_NODELAY: {e}");
         }
-        let framed = TokioFramed::new(stream);
-
         // Reset per-session GFX state for the new connection; size, avc444_enabled and all
         // hot-updated fields (bitrate/cursor/encoder/chroma/resolution) survive the reset.
         let pending_resolution = {
@@ -402,7 +415,8 @@ impl RdpServer {
         let capabilities = capabilities::capabilities(&self.opts, size, refresh_rect);
         let mut acceptor = Acceptor::new(self.opts.security.flag(), size, capabilities, self.creds.clone());
 
-        self.attach_channels(&mut acceptor);
+        self.attach_channels(&mut acceptor, &stream);
+        let framed = TokioFramed::new(stream);
 
         let res = ironrdp_acceptor::accept_begin(framed, &mut acceptor)
             .await
@@ -879,7 +893,8 @@ impl RdpServer {
         }
 
         // Get DRDYNVC channel ID for sending GFX frames
-        let drdynvc_channel_id = self.get_channel_id_by_type::<dvc::DrdynvcServer>();
+        let drdynvc_channel_id = self.get_channel_id_by_type::<dvc::DrdynvcServer>()
+            .or_else(|| self.get_channel_id_by_type::<AudioInputDvc>());
 
         let s = Rc::new(Mutex::new(self));
 

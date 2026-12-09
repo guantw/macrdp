@@ -15,6 +15,7 @@ pub mod server;
 pub mod tls;
 
 pub use callbacks::*;
+pub use macrdp_audio::run_microphone_helper;
 pub use config::{config_dir, AudioConfig, ClipboardConfig, DisconnectAction, ServerConfig};
 pub use macrdp_input::{KeyChord, KeyMapping, KeyOption, KeyboardMappings, Modifier, KEY_OPTIONS};
 pub use log_bridge::{LogBridgeLayer, init_log_file, log_file_path};

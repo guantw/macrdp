@@ -1,4 +1,6 @@
 pub mod converter;
+mod microphone;
+pub use microphone::run_microphone_helper;
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -154,6 +156,10 @@ impl MacAudioFactory {
 }
 
 impl SoundServerFactory for MacAudioFactory {
+    fn build_audio_input(&self) -> Option<Box<dyn ironrdp_server::AudioInputSink>> {
+        Some(microphone::input())
+    }
+
     fn build_backend(&self) -> Box<dyn RdpsndServerHandler> {
         let sender = self.event_sender.clone()
             .expect("event sender not set");

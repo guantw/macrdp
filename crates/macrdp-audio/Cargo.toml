@@ -10,6 +10,10 @@ tokio = { workspace = true, features = ["sync", "rt"] }
 ironrdp-server = "0.10"
 ironrdp-rdpsnd = "0.7"
 macrdp-capture = { path = "../macrdp-capture" }
+socket2 = "0.6"
+
+[build-dependencies]
+cc = "1"
 
 [dev-dependencies]
 approx = "0.5"

@@ -66,6 +66,7 @@ impl ServerEventHandler for CliHandler {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    macrdp_core::run_microphone_helper();
     let cli = Cli::parse();
     let config = cli.load_config()?;
 

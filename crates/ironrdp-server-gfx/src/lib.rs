@@ -18,6 +18,7 @@ mod handler;
 mod helper;
 mod server;
 mod sound;
+mod audio_input;
 
 #[cfg(test)]
 mod connection_tests;
