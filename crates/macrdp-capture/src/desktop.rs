@@ -34,12 +34,31 @@ pub struct DisplayInfo {
 
 /// Read desktop topology without changing display modes or asking for capture access.
 pub fn list_displays() -> Result<Vec<DisplayInfo>> {
+    describe_displays(CGDisplay::active_displays().map_err(|e| anyhow::anyhow!("List displays: {e:?}"))?)
+}
+
+/// Connected desktop geometry is available while displays sleep, before capture begins.
+pub fn list_connected_displays() -> Result<Vec<DisplayInfo>> {
+    extern "C" {
+        fn CGGetOnlineDisplayList(max_displays: u32, displays: *mut u32, count: *mut u32) -> i32;
+    }
+    let mut count = 0;
+    let result = unsafe { CGGetOnlineDisplayList(0, std::ptr::null_mut(), &mut count) };
+    anyhow::ensure!(result == 0, "List connected displays: {result}");
+    let mut ids = vec![0; count as usize];
+    let result = unsafe { CGGetOnlineDisplayList(count, ids.as_mut_ptr(), &mut count) };
+    anyhow::ensure!(result == 0, "List connected displays: {result}");
+    ids.truncate(count as usize);
+    describe_displays(ids)
+}
+
+fn describe_displays(ids: Vec<u32>) -> Result<Vec<DisplayInfo>> {
     extern "C" {
         fn CGDisplayCreateUUIDFromDisplayID(display: u32) -> CFUUIDRef;
     }
     let main = CGDisplay::main().id;
     let mut displays = Vec::new();
-    for id in CGDisplay::active_displays().map_err(|e| anyhow::anyhow!("List displays: {e:?}"))? {
+    for id in ids {
         let display = CGDisplay::new(id);
         // A mirror presents the same desktop, not an additional workspace.
         if display.mirrors_display() != 0 { continue; }

@@ -14,7 +14,7 @@ use screencapturekit::stream::delegate_trait::SCStreamDelegateTrait;
 use tokio::sync::{mpsc, Notify};
 
 mod desktop;
-pub use desktop::{list_displays, DesktopCapturer, DesktopLayout, DisplayGeometry, DisplayInfo, DisplayTarget};
+pub use desktop::{list_connected_displays, list_displays, DesktopCapturer, DesktopLayout, DisplayGeometry, DisplayInfo, DisplayTarget};
 
 /// Check if Screen Recording permission is granted (no prompt)
 pub fn check_screen_recording_permission() -> bool {

@@ -89,7 +89,7 @@ impl MacDisplay {
         let base_bitrate = bitrate_override
             .unwrap_or_else(|| macrdp_encode::screen_bitrate(width as u32, height as u32, frame_rate as f32, quality));
         tracing::info!(base_bitrate_mbps = base_bitrate as f64 / 1_000_000.0, "Base bitrate");
-        let native_size = macrdp_capture::list_displays().ok().and_then(|displays|
+        let native_size = macrdp_capture::list_connected_displays().ok().and_then(|displays|
             macrdp_capture::DesktopLayout::new(displays, &display_target.borrow(), 0, 0).ok()
         ).map(|layout| (layout.native_size.0.min(u16::MAX as u32) as u16,
             layout.native_size.1.min(u16::MAX as u32) as u16));
@@ -149,7 +149,7 @@ impl RdpServerDisplay for MacDisplay {
 
     fn prepare_connection(&mut self) {
         let target = self.display_target.borrow().clone();
-        match macrdp_capture::list_displays().and_then(|displays|
+        match macrdp_capture::list_connected_displays().and_then(|displays|
             macrdp_capture::DesktopLayout::new(displays, &target, 0, 0)
         ) {
             Ok(layout) => {

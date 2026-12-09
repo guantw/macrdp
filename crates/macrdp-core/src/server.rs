@@ -324,7 +324,7 @@ async fn start_server_inner(
         tls::ensure_tls_files(config.cert_path.as_deref(), config.key_path.as_deref())?;
 
     let layout = macrdp_capture::DesktopLayout::new(
-        macrdp_capture::list_displays()?, &config.display_target, 0, 0,
+        macrdp_capture::list_connected_displays()?, &config.display_target, 0, 0,
     )?;
     let (cg_w, cg_h) = (layout.logical_size.0 as u16, layout.logical_size.1 as u16);
     let (width, height) = if config.width > 0 && config.height > 0 {
