@@ -41,6 +41,7 @@ export const api = {
   openSystemPreferences: (pane: string) =>
     invoke<void>("open_system_preferences", { pane }),
   quitApp: () => invoke<void>("quit_app"),
+  getAutostart: () => invoke<boolean>("get_autostart"),
   setAutostart: (enabled: boolean) =>
     invoke<void>("set_autostart", { enabled }),
 };

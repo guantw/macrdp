@@ -3,6 +3,7 @@ use std::sync::Arc;
 use tauri::Emitter;
 use tauri::Manager;
 use tauri::State;
+use tauri_plugin_autostart::ManagerExt;
 
 use serde::Serialize;
 
@@ -17,11 +18,8 @@ pub struct SetConfigResponse {
 }
 
 #[tauri::command]
-pub async fn start_server(
-    app: tauri::AppHandle,
-    state: State<'_, Arc<AppState>>,
-) -> Result<ServerStatus, String> {
-    tracing::info!("start_server called");
+pub async fn start_server(app: tauri::AppHandle) -> Result<ServerStatus, String> {
+    let state = app.state::<Arc<AppState>>();
 
     // Serialize the full operation so two windows cannot start duplicate servers.
     let mut guard = state.server_handle.lock().await;
@@ -362,11 +360,15 @@ pub async fn quit_app(
 }
 
 #[tauri::command]
+pub fn get_autostart(app: tauri::AppHandle) -> Result<bool, String> {
+    app.autolaunch().is_enabled().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 pub fn set_autostart(
     enabled: bool,
     app: tauri::AppHandle,
 ) -> Result<(), String> {
-    use tauri_plugin_autostart::ManagerExt;
     let autolaunch = app.autolaunch();
     if enabled {
         autolaunch

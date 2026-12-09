@@ -44,17 +44,10 @@ pub fn run() {
             MacosLauncher::LaunchAgent,
             Some(vec![]),
         ))
-        .setup(|app| {
+        .setup(move |app| {
             let handle = app.handle().clone();
-
-            // Initialize application state
-            state::init_app_state(&handle)?;
-
-            // Request permissions proactively on startup (non-blocking)
-            std::thread::spawn(|| {
-                let perms = macrdp_core::permissions::request_permissions();
-                tracing::info!(?perms, "Startup permission request completed");
-            });
+            let start_server_on_launch = ui_config.start_server_on_launch;
+            app.manage(Arc::new(state::AppState::new(ui_config)));
 
             // Database for logs and history
             let db_path = dirs::data_dir()
@@ -99,6 +92,20 @@ pub fn run() {
                 });
             }
 
+            if start_server_on_launch {
+                tauri::async_runtime::spawn(async move {
+                    if let Err(error) = commands::start_server(handle).await {
+                        tracing::error!(%error, "Failed to start RDP on launch");
+                    }
+                });
+            } else {
+                // Starting the server already requests these permissions.
+                std::thread::spawn(|| {
+                    let perms = macrdp_core::permissions::request_permissions();
+                    tracing::info!(?perms, "Startup permission request completed");
+                });
+            }
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -121,6 +128,7 @@ pub fn run() {
             commands::show_main_window,
             commands::open_system_preferences,
             commands::quit_app,
+            commands::get_autostart,
             commands::set_autostart,
         ])
         .build(tauri::generate_context!())

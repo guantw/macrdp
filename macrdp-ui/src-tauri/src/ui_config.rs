@@ -34,7 +34,7 @@ pub struct UiConfig {
     // ── Application ─────────────────────────────────────────
     pub log_level: String,
     pub theme: String,
-    pub autostart: bool,
+    pub start_server_on_launch: bool,
     pub keyboard_mappings: macrdp_core::KeyboardMappings,
 }
 
@@ -58,7 +58,7 @@ impl Default for UiConfig {
             show_cursor: false,
             log_level: "warn".to_string(),
             theme: "system".to_string(),
-            autostart: false,
+            start_server_on_launch: false,
             keyboard_mappings: macrdp_core::KeyboardMappings::default(),
         }
     }
@@ -106,9 +106,7 @@ impl UiConfig {
     }
 
     /// Update a single field by key name from a JSON value.
-    /// Returns `restart_required`: `false` for hot-updatable fields
-    /// (frame_rate, bitrate_mbps, log_level, theme, autostart), `true` for
-    /// everything else.
+    /// Returns whether the user needs to restart the running server.
     pub fn set_field(
         &mut self,
         key: &str,
@@ -216,19 +214,15 @@ impl UiConfig {
                     .ok_or("theme must be a string")?
                     .to_string();
             }
-            "autostart" => {
-                self.autostart = value
+            "start_server_on_launch" => {
+                self.start_server_on_launch = value
                     .as_bool()
-                    .ok_or("autostart must be a boolean")?;
+                    .ok_or("start_server_on_launch must be a boolean")?;
             }
             _ => return Err(format!("unknown config key: {key}")),
         }
 
-        // Hot-updatable fields do NOT require a restart.
-        // Only "theme" and "autostart" are pure UI settings.
-        // All other server settings are hot-updatable or auto-restarted.
-        let restart_required = false;
-        Ok(restart_required)
+        Ok(false)
     }
 
     /// Convert to the core library's `ServerConfig` used to start the server.
@@ -270,6 +264,24 @@ impl UiConfig {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn starting_rdp_on_launch_is_opt_in_and_survives_relaunch() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config-ui.toml");
+        // Older installations could already be set to open macrdp at login.
+        std::fs::write(&path, "autostart = true\nport = 13389\n").unwrap();
+        let mut config = UiConfig::load_from(&path).unwrap();
+        assert!(!config.start_server_on_launch);
+
+        for enabled in [true, false] {
+            assert!(!config.set_field("start_server_on_launch", &json!(enabled)).unwrap());
+            config.save_to(&path).unwrap();
+            config = UiConfig::load_from(&path).unwrap();
+            assert_eq!(config.start_server_on_launch, enabled);
+            assert_eq!(config.port, 13389);
+        }
+    }
 
     #[test]
     fn display_selection_defaults_and_round_trips_through_ui_and_server_config() {

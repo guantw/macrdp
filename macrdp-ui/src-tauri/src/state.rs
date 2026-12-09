@@ -2,8 +2,6 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use serde::Serialize;
-use tauri::AppHandle;
-use tauri::Manager;
 use tokio::sync::Mutex;
 
 use macrdp_core::ServerHandle;
@@ -37,23 +35,14 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new() -> Self {
+    pub fn new(ui_config: UiConfig) -> Self {
         Self {
             status: std::sync::Mutex::new(ServerStatus::default()),
             metrics: Mutex::new(Metrics::default()),
             connections: Mutex::new(Vec::new()),
             logs: Mutex::new(VecDeque::new()),
             server_handle: Arc::new(Mutex::new(None)),
-            ui_config: Mutex::new(UiConfig::load().unwrap_or_default()),
+            ui_config: Mutex::new(ui_config),
         }
     }
-}
-
-/// Initialize application state and register it with the Tauri app.
-pub fn init_app_state(
-    handle: &AppHandle,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let state = Arc::new(AppState::new());
-    handle.manage(state);
-    Ok(())
 }

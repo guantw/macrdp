@@ -69,15 +69,25 @@ const selectItems = {
 
 function Settings() {
   const [config, setConfig] = useState<UiConfig | null>(null);
+  const [launchAtLogin, setLaunchAtLogin] = useState<boolean | null>(null);
+  const [savingLogin, setSavingLogin] = useState(false);
+  const [error, setError] = useState("");
   const [restartRequired, setRestartRequired] = useState(false);
   const [activeCategory, setActiveCategory] = useState<CategoryId>("rdp");
   const { theme, setTheme } = useTheme();
 
   useEffect(() => {
-    api.getConfig().then(setConfig).catch(console.error);
+    api.getConfig().then(setConfig).catch((err) => setError(`读取设置失败：${err}`));
   }, []);
 
+  useEffect(() => {
+    if (activeCategory === "general") {
+      api.getAutostart().then(setLaunchAtLogin).catch((err) => setError(`读取登录启动项失败：${err}`));
+    }
+  }, [activeCategory]);
+
   const updateConfig = async (key: keyof UiConfig, value: unknown) => {
+    setError("");
     try {
       const result = await api.setConfig(key, value);
       if (result.restart_required) {
@@ -85,23 +95,27 @@ function Settings() {
       }
       setConfig((prev) => (prev ? { ...prev, [key]: value } : prev));
     } catch (err) {
-      console.error("Failed to update config:", err);
+      setError(`保存设置失败：${err}`);
     }
   };
 
   const handleAutostart = async (enabled: boolean) => {
+    setSavingLogin(true);
+    setError("");
     try {
       await api.setAutostart(enabled);
-      await updateConfig("autostart", enabled);
+      setLaunchAtLogin(enabled);
     } catch (err) {
-      console.error("Failed to set autostart:", err);
+      setError(`更新登录启动项失败：${err}`);
+    } finally {
+      setSavingLogin(false);
     }
   };
 
   if (!config) {
     return (
       <div className="flex items-center justify-center py-20 text-sm text-text-muted">
-        加载配置中...
+        {error || "加载配置中..."}
       </div>
     );
   }
@@ -127,6 +141,7 @@ function Settings() {
 
       {/* Right panel */}
       <div className="flex-1 overflow-y-auto p-4">
+        {error && <p role="alert" className="mb-3 text-xs text-destructive">{error}</p>}
         {/* Restart required banner */}
         {restartRequired && (
           <Alert
@@ -355,6 +370,23 @@ function Settings() {
 
         {activeCategory === "general" && (
           <CategorySection title="通用">
+            <SettingRow label="登录时自动打开 macrdp">
+              <Switch
+                aria-label="登录时自动打开 macrdp"
+                checked={launchAtLogin ?? false}
+                disabled={launchAtLogin === null || savingLogin}
+                onCheckedChange={handleAutostart}
+              />
+            </SettingRow>
+
+            <SettingRow label="打开 macrdp 时启动 RDP 服务">
+              <Switch
+                aria-label="打开 macrdp 时启动 RDP 服务"
+                checked={config.start_server_on_launch}
+                onCheckedChange={(enabled) => updateConfig("start_server_on_launch", enabled)}
+              />
+            </SettingRow>
+
             <SettingRow label="日志级别">
               <Select
                 items={selectItems.logLevel}
@@ -370,13 +402,6 @@ function Settings() {
                   ))}
                 </SelectContent>
               </Select>
-            </SettingRow>
-
-            <SettingRow label="开机自启">
-              <Switch
-                checked={config.autostart}
-                onCheckedChange={handleAutostart}
-              />
             </SettingRow>
 
             <SettingRow label="主题">
