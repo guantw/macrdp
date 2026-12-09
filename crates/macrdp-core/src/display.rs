@@ -60,6 +60,7 @@ pub struct MacDisplay {
     stop_requested: Arc<tokio::sync::Notify>,
     disconnect_action: Arc<Mutex<DisconnectAction>>,
     session: Option<DisplaySession>,
+    desktop_mirror: Option<crate::desktop_mirror::DesktopMirror>,
     display_target: tokio::sync::watch::Receiver<DisplayTarget>,
     refresh_rect: tokio::sync::watch::Sender<()>,
     display_state: Arc<RwLock<crate::callbacks::DisplayState>>,
@@ -108,6 +109,7 @@ impl MacDisplay {
             stop_requested,
             disconnect_action,
             session: None,
+            desktop_mirror: None,
             display_target,
             refresh_rect: tokio::sync::watch::Sender::new(()),
             display_state,
@@ -169,8 +171,24 @@ impl RdpServerDisplay for MacDisplay {
         self.privacy_screen.begin();
     }
 
+    async fn set_client_monitor_count(&mut self, count: usize) -> Result<()> {
+        tracing::info!(count, "Client session monitor count");
+        if count == 1 {
+            self.desktop_mirror = Some(crate::desktop_mirror::DesktopMirror::start().await
+                .map_err(|error| {
+                    self.display_state.write().unwrap().error =
+                        Some(format!("Single-screen desktop: {error:#}"));
+                    error
+                })?);
+        }
+        Ok(())
+    }
+
     async fn connection_closed(&mut self) {
         self.privacy_screen.close().await;
+        if let Some(mirror) = self.desktop_mirror.take() {
+            mirror.stop().await;
+        }
         if let Some(session) = self.session.as_mut() {
             session.finish().await;
         }
@@ -1693,6 +1711,7 @@ mod tests {
             stop_requested: Arc::new(tokio::sync::Notify::new()),
             disconnect_action: Arc::new(Mutex::new(DisconnectAction::None)),
             session: None,
+            desktop_mirror: None,
             display_target: tokio::sync::watch::channel(DisplayTarget::Primary).1,
             refresh_rect: tokio::sync::watch::Sender::new(()),
             privacy_screen: Arc::new(crate::privacy::PrivacyScreen::new(false)),

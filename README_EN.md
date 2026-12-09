@@ -105,6 +105,8 @@ All displays are composed into one RDP canvas, preserving their relative positio
 
 Selections use stable display UUIDs. A disconnected selection falls back to the primary display and is restored when reconnected. Capture and mouse input share the same layout, including negative coordinates for displays left of or above the primary. Switching does not change macOS mirroring, display modes or window positions.
 
+After a single-monitor RDP session authenticates, extended local displays temporarily mirror one desktop before capture starts. Disconnecting or exiting the app restores the login session's display configuration. Switching can briefly blank the displays, change display modes and rearrange windows. The monitor count comes from the layout selected by the client for this connection. Legacy clients that omit the layout use the single-monitor behavior. An existing single desktop or a client declaring multiple monitors keeps its layout. macOS owns the application-scoped temporary configuration. A rejected mirroring request is reported as a connection error.
+
 ### Privacy screen
 
 The Display settings and menu-bar popover include a Privacy screen switch, off by default. Set `privacy_screen = true` in CLI configuration. While an authenticated remote connection is active, native windows cover all local displays and are excluded from remote capture. The switch applies immediately. Turning it off, disconnecting, stopping the service, or quitting removes the covers. Display configuration and local keyboard/mouse input remain unchanged.

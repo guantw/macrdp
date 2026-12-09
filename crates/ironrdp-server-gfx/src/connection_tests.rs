@@ -9,7 +9,7 @@ use std::time::Duration;
 use anyhow::Result;
 use bytes::Bytes;
 use ironrdp_connector::sspi::{self, credssp, generator::GeneratorState};
-use ironrdp_connector::{ClientConnector, Config, Credentials as ClientCredentials};
+use ironrdp_connector::{ClientConnector, ClientConnectorState, Config, Credentials as ClientCredentials, Sequence};
 use ironrdp_pdu::gcc::KeyboardType;
 use ironrdp_pdu::geometry::InclusiveRectangle;
 use ironrdp_pdu::input::fast_path::{FastPathInput, FastPathInputEvent, KeyboardFlags};
@@ -37,6 +37,7 @@ struct Observations {
     sessions_started: AtomicUsize,
     sessions_finished: AtomicUsize,
     keys_held: AtomicBool,
+    client_monitor_count: AtomicUsize,
 }
 
 struct TestDisplay {
@@ -56,6 +57,13 @@ impl RdpServerDisplay for TestDisplay {
         assert!(!self.session_active);
         self.session_active = true;
         self.observations.sessions_started.fetch_add(1, Ordering::SeqCst);
+    }
+
+    async fn set_client_monitor_count(&mut self, count: usize) -> Result<()> {
+        assert!(self.session_active, "monitor policy requires an authenticated session");
+        assert_eq!(self.observations.live_displays.load(Ordering::SeqCst), 0);
+        self.observations.client_monitor_count.store(count, Ordering::SeqCst);
+        Ok(())
     }
 
     async fn connection_closed(&mut self) {
@@ -395,6 +403,12 @@ async fn authenticated_sessions_deliver_frames_and_input_and_survive_failed_reco
                 (64, 48)
             };
             let attempts_before = observations.display_attempts.load(Ordering::SeqCst);
+            let monitors_before = observations.client_monitor_count.load(Ordering::SeqCst);
+            let client_monitor_count = match successful_connections {
+                2 => Some(1),
+                3 => Some(2),
+                _ => None,
+            };
             observations.fail_next_display.store(
                 matches!(expected, Expected::DisplayRejected),
                 Ordering::SeqCst,
@@ -410,6 +424,16 @@ async fn authenticated_sessions_deliver_frames_and_input_and_survive_failed_reco
             }
             let mut connector = ClientConnector::new(config, stream.local_addr().unwrap());
             let mut framed = TokioFramed::new(stream);
+            let mut negotiation = ironrdp_core::WriteBuf::new();
+            connector.step(&[], &mut negotiation).unwrap();
+            framed.write_all(negotiation.filled()).await.unwrap();
+            let (_, reply) = framed.read_pdu().await.unwrap();
+            let ironrdp_pdu::x224::X224(ironrdp_pdu::nego::ConnectionConfirm::Response { flags, .. }) =
+                ironrdp_core::decode(&reply).unwrap() else { panic!("negotiation rejected") };
+            assert!(flags.contains(ironrdp_pdu::nego::ResponseFlags::EXTENDED_CLIENT_DATA_SUPPORTED),
+                "clients need this flag before they can send their monitor layout");
+            negotiation.clear();
+            connector.step(&reply, &mut negotiation).unwrap();
             let upgrade = connect_begin(&mut framed, &mut connector).await.unwrap();
             let stream = framed.into_inner_no_leftover();
             let tls = TlsConnector::from(Arc::clone(&client_tls))
@@ -429,6 +453,26 @@ async fn authenticated_sessions_deliver_frames_and_input_and_survive_failed_reco
                     )
                     .await?;
                 }
+                // Exercise CS_MONITOR through the real TLS handshake. The stock
+                // connector only emits a single-screen request without this block.
+                let mut initial = ironrdp_core::WriteBuf::new();
+                connector.step(&[], &mut initial)?;
+                if let Some(count) = client_monitor_count {
+                    let ClientConnectorState::BasicSettingsExchangeWaitResponse { connect_initial } =
+                        &mut connector.state else { panic!("expected the initial GCC request") };
+                    let mut blocks = connect_initial.conference_create_request.gcc_blocks().clone();
+                    blocks.monitor = Some(ironrdp_pdu::gcc::ClientMonitorData {
+                        monitors: (0..count).map(|index| ironrdp_pdu::gcc::Monitor {
+                            left: index * 1024, top: 0, right: (index + 1) * 1024 - 1, bottom: 767,
+                            flags: if index == 0 { ironrdp_pdu::gcc::MonitorFlags::PRIMARY }
+                                else { ironrdp_pdu::gcc::MonitorFlags::empty() },
+                        }).collect(),
+                    });
+                    *connect_initial = ironrdp_pdu::mcs::ConnectInitial::with_gcc_blocks(blocks)?;
+                    initial.clear();
+                    ironrdp_connector::encode_x224_packet(connect_initial, &mut initial)?;
+                }
+                framed.write_all(initial.filled()).await?;
                 Ok(connect_finalize(
                     upgraded,
                     connector,
@@ -443,6 +487,7 @@ async fn authenticated_sessions_deliver_frames_and_input_and_survive_failed_reco
             .await;
 
             if matches!(expected, Expected::AuthenticationRejected) {
+                assert_eq!(observations.client_monitor_count.load(Ordering::SeqCst), monitors_before);
                 assert!(
                     result.is_err(),
                     "unauthenticated session accepted (NLA={nla})"
@@ -474,6 +519,8 @@ async fn authenticated_sessions_deliver_frames_and_input_and_survive_failed_reco
                         Err(_) => break None,
                     }
                 };
+                assert_eq!(observations.client_monitor_count.load(Ordering::SeqCst),
+                    client_monitor_count.unwrap_or(1) as usize);
                 assert_eq!(
                     received_frame.is_some(),
                     matches!(expected, Expected::Frame),

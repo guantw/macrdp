@@ -965,7 +965,9 @@ impl RdpServer {
         debug!("Client accepted");
 
         if !result.reactivation {
-            self.display.lock().await.connection_started().await;
+            let mut display = self.display.lock().await;
+            display.connection_started().await;
+            display.set_client_monitor_count(result.client_monitor_count).await?;
         }
 
         if !result.input_events.is_empty() {

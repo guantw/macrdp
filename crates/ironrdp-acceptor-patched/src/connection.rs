@@ -35,6 +35,7 @@ pub struct Acceptor {
     saved_for_reactivation: AcceptorState,
     pub(crate) creds: Option<Credentials>,
     reactivation: bool,
+    client_monitor_count: usize,
 }
 
 #[derive(Debug)]
@@ -45,6 +46,8 @@ pub struct AcceptorResult {
     pub user_channel_id: u16,
     pub io_channel_id: u16,
     pub reactivation: bool,
+    /// Displays selected for this RDP session. Legacy single-screen clients omit CS_MONITOR.
+    pub client_monitor_count: usize,
 }
 
 impl Acceptor {
@@ -65,6 +68,7 @@ impl Acceptor {
             saved_for_reactivation: Default::default(),
             creds,
             reactivation: false,
+            client_monitor_count: 1,
         }
     }
 
@@ -106,6 +110,7 @@ impl Acceptor {
             saved_for_reactivation,
             creds: consumed.creds,
             reactivation: true,
+            client_monitor_count: consumed.client_monitor_count,
         })
     }
 
@@ -159,6 +164,7 @@ impl Acceptor {
                 user_channel_id: self.user_channel_id,
                 io_channel_id: self.io_channel_id,
                 reactivation: self.reactivation,
+                client_monitor_count: self.client_monitor_count,
             }),
             previous_state => {
                 self.state = previous_state;
@@ -327,7 +333,7 @@ impl Sequence for Acceptor {
                     return Err(ConnectorError::general("failed to negotiate security protocol"));
                 };
                 let connection_confirm = nego::ConnectionConfirm::Response {
-                    flags: nego::ResponseFlags::empty(),
+                    flags: nego::ResponseFlags::EXTENDED_CLIENT_DATA_SUPPORTED,
                     protocol,
                 };
 
@@ -388,6 +394,7 @@ impl Sequence for Acceptor {
                 debug!(message = ?settings_initial, "Received");
 
                 let gcc_blocks = settings_initial.conference_create_request.into_gcc_blocks();
+                self.client_monitor_count = gcc_blocks.monitor.as_ref().map_or(1, |data| data.monitors.len());
                 let early_capability = gcc_blocks.core.optional_data.early_capability_flags;
 
                 let joined: Vec<_> = gcc_blocks

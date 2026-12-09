@@ -6,6 +6,7 @@ pub mod config;
 pub mod cursor;
 pub mod display;
 mod display_power;
+mod desktop_mirror;
 pub mod handler;
 pub mod log_bridge;
 pub mod permissions;

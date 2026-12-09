@@ -353,6 +353,9 @@ pub trait RdpServerDisplay: Send {
     /// Display reactivation (for example, a resize) does not start a new connection.
     async fn connection_started(&mut self) {}
 
+    /// Apply the client's initial monitor count after authentication and before input or capture.
+    async fn set_client_monitor_count(&mut self, _count: usize) -> Result<()> { Ok(()) }
+
     /// Called after display updates are dropped and held input is released.
     /// Implementations should ignore calls without an active authenticated session.
     async fn connection_closed(&mut self) {}

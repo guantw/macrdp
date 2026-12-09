@@ -50,8 +50,12 @@ struct PrivacyHelper {
             }
         }
         let lifecycle = PrivacyApplicationDelegate { lifecycle in
-            lifecycle.onScreensChanged = { refresh() }
-            refresh()
+            if CommandLine.arguments.contains("--mirror-desktop") {
+                DesktopMirror.start()
+            } else {
+                lifecycle.onScreensChanged = { refresh() }
+                refresh()
+            }
         }
         app.delegate = lifecycle
         withExtendedLifetime(lifecycle) { app.run() }
