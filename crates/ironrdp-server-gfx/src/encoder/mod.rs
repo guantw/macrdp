@@ -91,6 +91,7 @@ impl Default for UpdateEncoderCodecs {
 pub(crate) struct UpdateEncoder {
     desktop_size: DesktopSize,
     framebuffer: Option<Framebuffer>,
+    pub(crate) refresh_rect: Option<tokio::sync::watch::Receiver<()>>,
     bitmap_updater: Option<BitmapUpdater>,
 }
 
@@ -129,6 +130,7 @@ impl UpdateEncoder {
         Ok(Self {
             desktop_size,
             framebuffer: None,
+            refresh_rect: None,
             bitmap_updater: Some(bitmap_updater),
         })
     }
@@ -204,6 +206,14 @@ impl UpdateEncoder {
     }
 
     fn bitmap_diffs(&mut self, bitmap: &BitmapUpdate) -> Vec<Rect> {
+        // After a client repaint request, our previous pixels no longer
+        // describe the client's surface. Rebuild the baseline on the next full bitmap.
+        if let Some(refresh) = &mut self.refresh_rect {
+            if refresh.has_changed().unwrap_or(false) {
+                refresh.borrow_and_update();
+                self.framebuffer = None;
+            }
+        }
         // TODO: we may want to make it optional for servers that already provide damaged regions
         const USE_DIFFS: bool = true;
 

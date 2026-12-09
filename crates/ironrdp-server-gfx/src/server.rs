@@ -390,13 +390,16 @@ impl RdpServer {
             self.display.lock().await.set_resolution(res);
         }
 
-        let size = self.display.lock().await.size().await;
+        let (size, refresh_rect) = {
+            let mut display = self.display.lock().await;
+            (display.size().await, display.refresh_rect_signal().is_some())
+        };
         {
             let mut gs = self.gfx_state.lock().unwrap();
             gs.width = size.width;
             gs.height = size.height;
         }
-        let capabilities = capabilities::capabilities(&self.opts, size);
+        let capabilities = capabilities::capabilities(&self.opts, size, refresh_rect);
         let mut acceptor = Acceptor::new(self.opts.security.flag(), size, capabilities, self.creds.clone());
 
         self.attach_channels(&mut acceptor);
@@ -1059,9 +1062,13 @@ impl RdpServer {
             }
         }
 
-        let desktop_size = self.display.lock().await.size().await;
-        let encoder = UpdateEncoder::new(desktop_size, surface_flags, update_codecs)
-            .context("failed to initialize update encoder")?;
+        let encoder = {
+            let mut display = self.display.lock().await;
+            let mut encoder = UpdateEncoder::new(display.size().await, surface_flags, update_codecs)
+                .context("failed to initialize update encoder")?;
+            encoder.refresh_rect = display.refresh_rect_signal().map(|signal| signal.subscribe());
+            encoder
+        };
 
         let state = self
             .client_loop(reader, writer, result.io_channel_id, result.user_channel_id, encoder)
@@ -1133,6 +1140,12 @@ impl RdpServer {
         }
     }
 
+    async fn request_repaint(&self) {
+        if let Some(signal) = self.display.lock().await.refresh_rect_signal() {
+            signal.send_replace(());
+        }
+    }
+
     async fn handle_io_channel_data(&mut self, data: SendDataRequest<'_>) -> Result<bool> {
         let control: rdp::headers::ShareControlHeader = decode(data.user_data.as_ref())?;
 
@@ -1146,12 +1159,23 @@ impl RdpServer {
                     return Ok(true);
                 }
 
+                rdp::headers::ShareDataPdu::RefreshRectangle(pdu) => {
+                    if !pdu.areas_to_refresh.is_empty() {
+                        self.request_repaint().await;
+                    }
+                }
+
                 // allowDisplayUpdates == SUPPRESS_DISPLAY_UPDATES carries no desktopRect.
                 rdp::headers::ShareDataPdu::SuppressOutput(pdu) => {
                     let suppressed = pdu.desktop_rect.is_none();
-                    let mut gs = self.gfx_state.lock().unwrap();
-                    gs.output_suppressed = suppressed;
-                    gs.suppress_notify.notify_one();
+                    let previously_suppressed = {
+                        let mut gs = self.gfx_state.lock().unwrap();
+                        gs.suppress_notify.notify_one();
+                        std::mem::replace(&mut gs.output_suppressed, suppressed)
+                    };
+                    if previously_suppressed && !suppressed {
+                        self.request_repaint().await;
+                    }
                     info!(suppressed, "Client suppress output");
                 }
 

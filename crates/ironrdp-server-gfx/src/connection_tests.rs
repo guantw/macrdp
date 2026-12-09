@@ -11,8 +11,10 @@ use bytes::Bytes;
 use ironrdp_connector::sspi::{self, credssp, generator::GeneratorState};
 use ironrdp_connector::{ClientConnector, Config, Credentials as ClientCredentials};
 use ironrdp_pdu::gcc::KeyboardType;
+use ironrdp_pdu::geometry::InclusiveRectangle;
 use ironrdp_pdu::input::fast_path::{FastPathInput, FastPathInputEvent, KeyboardFlags};
 use ironrdp_pdu::rdp::capability_sets::MajorPlatformType;
+use ironrdp_pdu::rdp::{headers::ShareDataPdu, refresh_rectangle::RefreshRectanglePdu};
 use ironrdp_pdu::Action;
 use ironrdp_tokio::{
     connect_begin, connect_finalize, mark_as_upgraded, FramedWrite, NetworkClient, TokioFramed,
@@ -38,12 +40,17 @@ struct Observations {
 
 struct TestDisplay {
     observations: Arc<Observations>,
+    refresh: tokio::sync::watch::Sender<()>,
     size: DesktopSize,
     session_active: bool,
 }
 
 #[async_trait::async_trait]
 impl RdpServerDisplay for TestDisplay {
+    fn refresh_rect_signal(&self) -> Option<&tokio::sync::watch::Sender<()>> {
+        Some(&self.refresh)
+    }
+
     async fn connection_started(&mut self) {
         assert!(!self.session_active);
         self.session_active = true;
@@ -94,6 +101,7 @@ impl RdpServerDisplay for TestDisplay {
             .fetch_add(1, Ordering::SeqCst);
         Ok(Box::new(TestUpdates {
             observations: Arc::clone(&self.observations),
+            refresh: self.refresh.subscribe(),
             sent: false,
         }))
     }
@@ -101,6 +109,7 @@ impl RdpServerDisplay for TestDisplay {
 
 struct TestUpdates {
     observations: Arc<Observations>,
+    refresh: tokio::sync::watch::Receiver<()>,
     sent: bool,
 }
 
@@ -116,7 +125,7 @@ impl Drop for TestUpdates {
 impl RdpServerDisplayUpdates for TestUpdates {
     async fn next_update(&mut self) -> Result<Option<DisplayUpdate>> {
         if std::mem::replace(&mut self.sent, true) {
-            return std::future::pending().await;
+            self.refresh.changed().await?;
         }
         Ok(Some(DisplayUpdate::Bitmap(BitmapUpdate {
             x: 0,
@@ -303,6 +312,7 @@ async fn authenticated_sessions_deliver_frames_and_input_and_survive_failed_reco
         .with_input_handler(TestInput(Arc::clone(&observations)))
         .with_display_handler(TestDisplay {
             observations: Arc::clone(&observations),
+            refresh: tokio::sync::watch::Sender::new(()),
             session_active: false,
             size: DesktopSize {
                 width: 64,
@@ -386,10 +396,15 @@ async fn authenticated_sessions_deliver_frames_and_input_and_survive_failed_reco
                 Ordering::SeqCst,
             );
             let stream = TcpStream::connect(address).await.unwrap();
-            let mut connector = ClientConnector::new(
-                client_config(nla, username, password),
-                stream.local_addr().unwrap(),
-            );
+            let mut config = client_config(nla, username, password);
+            if successful_connections == 1 && matches!(expected, Expected::Frame) {
+                // Raw surface bits let us compare the actual pixels across both redraws.
+                config.bitmap = Some(ironrdp_connector::BitmapConfig {
+                    lossy_compression: false, color_depth: 32,
+                    codecs: ironrdp_pdu::rdp::capability_sets::BitmapCodecs(Vec::new()),
+                });
+            }
+            let mut connector = ClientConnector::new(config, stream.local_addr().unwrap());
             let mut framed = TokioFramed::new(stream);
             let upgrade = connect_begin(&mut framed, &mut connector).await.unwrap();
             let stream = framed.into_inner_no_leftover();
@@ -450,13 +465,13 @@ async fn authenticated_sessions_deliver_frames_and_input_and_survive_failed_reco
                 }
                 let received_frame = loop {
                     match framed.read_pdu().await {
-                        Ok((Action::FastPath, bytes)) => break !bytes.is_empty(),
+                        Ok((Action::FastPath, bytes)) => break Some(bytes),
                         Ok(_) => continue,
-                        Err(_) => break false,
+                        Err(_) => break None,
                     }
                 };
                 assert_eq!(
-                    received_frame,
+                    received_frame.is_some(),
                     matches!(expected, Expected::Frame),
                     "{expected:?}, NLA={nla}"
                 );
@@ -464,7 +479,25 @@ async fn authenticated_sessions_deliver_frames_and_input_and_survive_failed_reco
                     observations.display_attempts.load(Ordering::SeqCst),
                     attempts_before + 1
                 );
-                if received_frame {
+                if let Some(first_frame) = received_frame {
+                    if successful_connections == 1 {
+                        // The desktop is static. Only the client's request can produce a second bitmap.
+                        let mut request = ironrdp_core::WriteBuf::new();
+                        let refresh = ShareDataPdu::RefreshRectangle(RefreshRectanglePdu {
+                            areas_to_refresh: vec![InclusiveRectangle { left: 0, top: 0, right: 63, bottom: 47 }],
+                        });
+                        ironrdp_connector::legacy::encode_share_data(result.user_channel_id, result.io_channel_id,
+                            0, refresh, &mut request).unwrap();
+                        framed.write_all(request.filled()).await.unwrap();
+                        loop {
+                            let pdu = tokio::time::timeout(Duration::from_secs(3), framed.read_pdu())
+                                .await.expect("client redraw request was not answered").unwrap();
+                            if let (Action::FastPath, repaint) = pdu {
+                                assert_eq!(repaint, first_frame, "the static bitmap must be redrawn");
+                                break;
+                            }
+                        }
+                    }
                     let keys_before = observations.keys.load(Ordering::SeqCst);
                     let key = FastPathInput::single(FastPathInputEvent::KeyboardEvent(
                         KeyboardFlags::empty(),

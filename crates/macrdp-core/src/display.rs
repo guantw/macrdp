@@ -61,6 +61,7 @@ pub struct MacDisplay {
     disconnect_action: Arc<Mutex<DisconnectAction>>,
     session: Option<DisplaySession>,
     display_target: tokio::sync::watch::Receiver<DisplayTarget>,
+    refresh_rect: tokio::sync::watch::Sender<()>,
     display_state: Arc<RwLock<crate::callbacks::DisplayState>>,
     pub(crate) privacy_screen: Arc<crate::privacy::PrivacyScreen>,
 }
@@ -108,6 +109,7 @@ impl MacDisplay {
             disconnect_action,
             session: None,
             display_target,
+            refresh_rect: tokio::sync::watch::Sender::new(()),
             display_state,
             privacy_screen: Arc::new(crate::privacy::PrivacyScreen::new(false)),
         }
@@ -141,6 +143,10 @@ impl MacDisplay {
 
 #[async_trait::async_trait]
 impl RdpServerDisplay for MacDisplay {
+    fn refresh_rect_signal(&self) -> Option<&tokio::sync::watch::Sender<()>> {
+        Some(&self.refresh_rect)
+    }
+
     fn prepare_connection(&mut self) {
         let target = self.display_target.borrow().clone();
         match macrdp_capture::list_displays().and_then(|displays|
@@ -317,6 +323,7 @@ impl RdpServerDisplay for MacDisplay {
             flush_fail_streak: 0,
             next_flush_at: Instant::now(),
             display_target: self.display_target.clone(),
+            refresh_rect: self.refresh_rect.subscribe(),
             display_state: Arc::clone(&self.display_state),
             last_topology_check: Instant::now(),
             requested_target: target,
@@ -420,6 +427,7 @@ struct MacDisplayUpdates {
     bitmap_fallback: bool,
     /// Next encoded frame must be a keyframe (first frame / idle recovery) — never skipped.
     keyframe_requested: bool,
+    refresh_rect: tokio::sync::watch::Receiver<()>,
     /// Consecutive frames skipped because of ACK backlog.
     ack_skip_streak: u32,
     /// When the last whole-frame uncompressed update was sent (no-AVC420 client throttle).
@@ -516,10 +524,15 @@ impl RdpServerDisplayUpdates for MacDisplayUpdates {
             // static, so this runs at least once per capture interval — ≤ 1 s while suppressed).
             self.sync_suppressed().await;
             self.switch_to_gfx_if_negotiated();
+            if !self.suppressed && self.refresh_rect.has_changed().unwrap_or(false) {
+                self.refresh_rect.borrow_and_update();
+                if let Some(update) = self.repaint_cached_frame().await? {
+                    return Ok(Some(update));
+                }
+            }
             // Calculate timeout for idle IDR keepalive.
             // If we have a cached frame and are in idle state, wait at most until
             // the next IDR keepalive is due instead of blocking forever.
-            // Also the path that repaints the client right after suppression ends.
             let idle_deadline = if self.idle_frame_count > 0 && self.last_frame_cache.is_some() && !self.suppressed {
                 let elapsed = self.last_idr_time.elapsed();
                 if elapsed >= IDLE_IDR_INTERVAL {
@@ -548,7 +561,7 @@ impl RdpServerDisplayUpdates for MacDisplayUpdates {
             };
             // Wake even on a static desktop so plug/unplug and selection changes apply.
             let topology_in = Duration::from_secs(1).saturating_sub(self.last_topology_check.elapsed());
-            let idle_deadline = Some(idle_deadline.map_or(topology_in, |d| d.min(topology_in)));
+            let timeout = idle_deadline.map_or(topology_in, |d| d.min(topology_in));
             // Cursor shape changes preempt frame waiting (mpsc recv on both sides is cancel-safe).
             let (cur, cap) = (&mut self.cursor, &mut self.capturer);
             let cursor_changed = async {
@@ -557,53 +570,21 @@ impl RdpServerDisplayUpdates for MacDisplayUpdates {
                     None => std::future::pending().await,
                 }
             };
-            let event = if let Some(timeout) = idle_deadline {
-                let waited = tokio::select! {
-                    biased;
-                    _ = self.privacy_screen.changed.notified() => continue,
-                    _ = self.display_target.changed() => { self.display_target.mark_changed(); continue; },
-                    _ = self.suppress_notify.notified(), if self.suppressed => continue,
-                    p = cursor_changed => Err(p),
-                    r = tokio::time::timeout(timeout, cap.next_frame()) => Ok(r),
-                };
-                match waited {
-                    Err(Some(ptr)) => return Ok(Some(DisplayUpdate::RGBAPointer(ptr))),
-                    Err(None) => { self.cursor = None; continue; }
-                    Ok(Ok(Some(e))) => e,
-                    Ok(Ok(None)) => {
-                        if let Some(update) = self.cg_fallback_update().await? {
-                            return Ok(Some(update));
-                        }
-                        continue;
-                    }
-                    Ok(Err(_elapsed)) => {
-                        // Timeout — nothing newer is coming: flush an unsent frame first, else
-                        // idle IDR keepalive (only once actually due — the flush retry fires earlier).
-                        if self.cache_unsent {
-                            if let Some(update) = self.flush_unsent_cache().await? {
-                                return Ok(Some(update));
-                            }
-                        } else if let Some(update) = self.send_idle_idr(true).await? {
-                            return Ok(Some(update));
-                        }
-                        // No encoder/GFX available — re-armed by the deadline logic above
-                        continue;
-                    }
+            let event = tokio::select! {
+                biased;
+                _ = self.privacy_screen.changed.notified() => continue,
+                _ = self.display_target.changed() => { self.display_target.mark_changed(); continue; },
+                _ = self.suppress_notify.notified() => continue,
+                _ = self.refresh_rect.changed(), if !self.suppressed => {
+                    // Recheck the privacy exclusions and capture target before using cached pixels.
+                    self.refresh_rect.mark_changed();
+                    continue;
                 }
-            } else {
-                // Only this branch runs while suppressed (`idle_deadline` is None then), so the
-                // Notify wake lives here: `continue` re-runs `sync_suppressed` right away.
-                // A permit left over from the suppress edge just costs one spurious loop.
-                let waited = tokio::select! {
-                    biased;
-                    _ = self.privacy_screen.changed.notified() => continue,
-                    p = cursor_changed => Err(p),
-                    _ = self.suppress_notify.notified(), if self.suppressed => continue,
-                    r = cap.next_frame() => Ok(r),
-                };
-                match waited {
-                    Err(Some(ptr)) => return Ok(Some(DisplayUpdate::RGBAPointer(ptr))),
-                    Err(None) => { self.cursor = None; continue; }
+                p = cursor_changed => match p {
+                    Some(ptr) => return Ok(Some(DisplayUpdate::RGBAPointer(ptr))),
+                    None => { self.cursor = None; continue; }
+                },
+                r = tokio::time::timeout(timeout, cap.next_frame()) => match r {
                     Ok(Some(e)) => e,
                     Ok(None) => {
                         if let Some(update) = self.cg_fallback_update().await? {
@@ -611,7 +592,19 @@ impl RdpServerDisplayUpdates for MacDisplayUpdates {
                         }
                         continue;
                     }
-                }
+                    Err(_) => {
+                        if self.cache_unsent {
+                            if let Some(update) = self.flush_unsent_cache().await? {
+                                return Ok(Some(update));
+                            }
+                        } else if self.last_idr_time.elapsed() >= IDLE_IDR_INTERVAL {
+                            if let Some(update) = self.send_idle_idr(true).await? {
+                                return Ok(Some(update));
+                            }
+                        }
+                        continue;
+                    }
+                },
             };
 
             // Handle idle events (desktop unchanged)
@@ -731,7 +724,7 @@ impl MacDisplayUpdates {
 
     /// Mirror `GfxState::output_suppressed` and act on the edges: suppressed → capture at
     /// 1 fps and stop encoding (frames are still cached); restored → previous fps and an
-    /// immediate IDR from the cache (idle-IDR path) plus a keyframe for the next live frame.
+    /// immediate repaint from the cache or a keyframe on the next captured frame.
     async fn sync_suppressed(&mut self) {
         let suppressed = self.gfx_state.lock().unwrap().output_suppressed;
         if suppressed == self.suppressed {
@@ -747,11 +740,6 @@ impl MacDisplayUpdates {
             tracing::info!(fps = self.last_applied_fps, "Client restored output — resuming with keyframe");
             if let Err(e) = set_fps_with_timeout(&mut self.capturer, self.last_applied_fps).await {
                 tracing::warn!("Failed to restore frame rate after suppressed output: {e}");
-            }
-            self.keyframe_requested = true;
-            if self.last_frame_cache.is_some() {
-                self.idle_frame_count = self.idle_frame_count.max(1);
-                self.last_idr_time = Instant::now().checked_sub(IDLE_IDR_INTERVAL).unwrap_or(self.session_start);
             }
         }
     }
@@ -997,26 +985,34 @@ impl MacDisplayUpdates {
         }
     }
 
-    /// Re-encode the cached last frame: as an IDR keyframe (`force_kf`, idle keepalive / resume)
+    /// A full repaint covers every requested rectangle and restores both AVC444 views.
+    async fn repaint_cached_frame(&mut self) -> Result<Option<DisplayUpdate>> {
+        self.keyframe_requested = true;
+        let Some(frame) = self.cached_frame() else { return Ok(None) };
+        self.encode_and_send(frame).await
+    }
+
+    /// Re-encode the cached last frame: as an IDR keyframe (`force_kf`, idle keepalive)
     /// or as a refinement P-frame (first idle after activity). The cache itself is unchanged.
     /// Returns `None` if no cached frame or the client cannot take H.264 over GFX.
     async fn send_idle_idr(&mut self, force_kf: bool) -> Result<Option<DisplayUpdate>> {
         // `bitmap_fallback` covers the window where GFX negotiated late but the stream has not
         // yet switched over (next live frame does) — a refinement P-frame there has no IDR to reference.
-        if self.suppressed || self.bitmap_fallback || !self.gfx_state.lock().unwrap().avc420_supported() {
+        if self.suppressed || self.bitmap_fallback || self.encoder.is_none()
+            || !self.gfx_state.lock().unwrap().avc420_supported() {
             return Ok(None);
+        }
+        if force_kf {
+            return self.repaint_cached_frame().await;
         }
         let Some(cache) = self.last_frame_cache.as_ref() else { return Ok(None) };
-        if self.encoder.is_none() {
-            return Ok(None);
-        }
         let (vis_w, vis_h) = self.cached_frame_size();
         // Owned copy for the blocking pool: Bytes is refcounted, PixelBuffer gets its own retain.
         let input = cache.clone_ref();
 
         let t0 = Instant::now();
         let result = self
-            .with_encoder_blocking(move |enc| input.encode(enc, force_kf))
+            .with_encoder_blocking(move |enc| input.encode(enc, false))
             .await;
 
         match result {
@@ -1028,7 +1024,7 @@ impl MacDisplayUpdates {
                     is_keyframe = encoded.is_keyframe,
                     encode_ms = format!("{:.1}", encode_ms),
                     idle_frames = self.idle_frame_count,
-                    "{}", if force_kf { "Sent idle IDR keepalive" } else { "Sent idle refinement P-frame" }
+                    "Sent idle refinement frame"
                 );
                 if encoded.is_keyframe {
                     self.last_idr_time = Instant::now();
@@ -1048,11 +1044,11 @@ impl MacDisplayUpdates {
                 })))
             }
             Ok(_) => {
-                macrdp_encode::warn_limited!(force_kf, "Idle re-encode returned empty data");
+                macrdp_encode::warn_limited!("Idle refinement returned empty data");
                 Ok(None)
             }
             Err(e) => {
-                macrdp_encode::warn_limited!(force_kf, "Idle re-encode failed: {e}");
+                macrdp_encode::warn_limited!("Idle refinement failed: {e}");
                 Ok(None)
             }
         }
@@ -1698,6 +1694,7 @@ mod tests {
             disconnect_action: Arc::new(Mutex::new(DisconnectAction::None)),
             session: None,
             display_target: tokio::sync::watch::channel(DisplayTarget::Primary).1,
+            refresh_rect: tokio::sync::watch::Sender::new(()),
             privacy_screen: Arc::new(crate::privacy::PrivacyScreen::new(false)),
             display_state: Arc::new(RwLock::new(crate::callbacks::DisplayState {
                 target: DisplayTarget::Primary, applied_target: None, displays: vec![], error: None,

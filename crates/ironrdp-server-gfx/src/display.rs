@@ -334,6 +334,10 @@ pub trait RdpServerDisplay: Send {
     /// This must not start capture or alter the local desktop configuration.
     fn prepare_connection(&mut self) {}
 
+    /// Backends that can redraw a static desktop expose a per-stream repaint
+    /// signal. One full redraw covers all outstanding Refresh Rect requests.
+    fn refresh_rect_signal(&self) -> Option<&tokio::sync::watch::Sender<()>> { None }
+
     /// This method should return the current size of the display.
     /// Currently, there is no way for the client to negotiate resolution,
     /// so the size returned by this method will be enforced.
