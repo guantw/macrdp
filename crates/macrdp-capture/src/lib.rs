@@ -364,7 +364,8 @@ fn content_rect_in_pixels(
 ) -> Option<(f64, f64, f64, f64)> {
     let rect = rect?;
     let scale = scale_factor.filter(|scale| scale.is_finite() && *scale > 0.0)?;
-    let (x, y, w, h) = (rect.x * scale, rect.y * scale, rect.width * scale, rect.height * scale);
+    let (x, y) = (rect.origin.x * scale, rect.origin.y * scale);
+    let (w, h) = (rect.size.width * scale, rect.size.height * scale);
     (x.is_finite() && y.is_finite() && w.is_finite() && w > 0.0 && h.is_finite() && h > 0.0)
         .then_some((x, y, w, h))
 }
@@ -426,11 +427,12 @@ impl SCStreamOutputTrait for VideoOutputHandler {
         // Keep the source dimensions from this same frame: display mode changes can
         // alter the logical desktop while the configured output size stays fixed.
         let logical_size = sample.screen_rect()
-            .filter(|rect| {
-                rect.width.is_finite() && rect.width > 0.0
-                    && rect.height.is_finite() && rect.height > 0.0
+            .map(|rect| rect.size)
+            .filter(|size| {
+                size.width.is_finite() && size.width > 0.0
+                    && size.height.is_finite() && size.height > 0.0
             })
-            .map(|rect| (rect.width, rect.height));
+            .map(|size| (size.width, size.height));
         let output = CaptureOutput { event, content_rect, logical_size };
 
         // Never blocks the SCK callback: a Frame replaces an unread Frame (latest wins), an
@@ -545,6 +547,20 @@ impl SCStreamOutputTrait for AudioOutputHandler {
     }
 }
 
+fn frame_dirty_rects(sample: &CMSampleBuffer) -> Vec<Rect> {
+    sample.dirty_rects()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|rect| rect.size.width > 0.0 && rect.size.height > 0.0)
+        .map(|rect| Rect {
+            x: rect.origin.x.max(0.0) as u32,
+            y: rect.origin.y.max(0.0) as u32,
+            width: rect.size.width as u32,
+            height: rect.size.height as u32,
+        })
+        .collect()
+}
+
 fn extract_frame(sample: &CMSampleBuffer) -> Option<CaptureEvent> {
     use screencapturekit::cm::SCFrameStatus;
 
@@ -575,21 +591,6 @@ fn extract_frame(sample: &CMSampleBuffer) -> Option<CaptureEvent> {
         return None;
     }
 
-    // Extract dirty rects from the sample buffer
-    // Extract dirty rects — screencapturekit's CGRect has x/y/width/height fields
-    let dirty_rects = sample
-        .dirty_rects()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|r| r.width > 0.0 && r.height > 0.0)
-        .map(|r| Rect {
-            x: r.x.max(0.0) as u32,
-            y: r.y.max(0.0) as u32,
-            width: r.width as u32,
-            height: r.height as u32,
-        })
-        .collect::<Vec<_>>();
-
     let data = Bytes::copy_from_slice(pixels);
 
     let t = sample.presentation_timestamp();
@@ -605,7 +606,7 @@ fn extract_frame(sample: &CMSampleBuffer) -> Option<CaptureEvent> {
         data: FrameData::Raw(data),
         stride,
         timestamp_us,
-        dirty_rects,
+        dirty_rects: frame_dirty_rects(sample),
     }))
 }
 
@@ -638,20 +639,6 @@ fn extract_frame_nv12(sample: &CMSampleBuffer) -> Option<CaptureEvent> {
         return None;
     }
 
-    // Extract dirty rects (same logic as the BGRA path)
-    let dirty_rects = sample
-        .dirty_rects()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|r| r.width > 0.0 && r.height > 0.0)
-        .map(|r| Rect {
-            x: r.x.max(0.0) as u32,
-            y: r.y.max(0.0) as u32,
-            width: r.width as u32,
-            height: r.height as u32,
-        })
-        .collect::<Vec<_>>();
-
     let t = sample.presentation_timestamp();
     let timestamp_us = if t.timescale > 0 {
         ((t.value as u128 * 1_000_000) / t.timescale as u128) as u64
@@ -668,7 +655,7 @@ fn extract_frame_nv12(sample: &CMSampleBuffer) -> Option<CaptureEvent> {
         data: FrameData::PixelBuffer(safe_buf),
         stride: 0, // Not applicable for NV12 PixelBuffer mode
         timestamp_us,
-        dirty_rects,
+        dirty_rects: frame_dirty_rects(sample),
     }))
 }
 
@@ -1314,10 +1301,9 @@ mod tests {
     /// only the interval set would reset width/height/pixelFormat(BGRA)/showsCursor/
     /// queueDepth to their defaults; the capturer therefore resends its own full config.
     #[tokio::test]
-    async fn frame_rate_update_keeps_stream_config() {
-        // Only a missing TCC grant is a legitimate skip; any `new()` failure past that is a bug.
-        if let Err(e) = SCShareableContent::get() {
-            eprintln!("skipped: no Screen Recording permission: {e:?}");
+    async fn live_capture_applies_settings_across_rate_changes_and_reconnects() {
+        if !check_screen_recording_permission() {
+            eprintln!("skipped: no Screen Recording permission");
             return;
         }
         let mut cap = ScreenCapturer::new(
@@ -1332,6 +1318,15 @@ mod tests {
         // for more would hang there, so check exactly one (10 s timeout inside).
         let after = next_pixel_frame(&mut cap).await;
         assert_eq!(after, before, "frame rate update changed pixel format or size");
+
+        // A reconnect can start a new capture while the old stream finishes stopping.
+        drop(cap);
+        let mut next = ScreenCapturer::new(
+            CaptureConfig { width: 640, height: 360, frame_rate: 30, pixel_format: CapturePixelFormat::Bgra, show_cursor: false },
+            None,
+            Arc::new(Notify::new()),
+        ).await.unwrap();
+        assert_eq!(next_pixel_frame(&mut next).await, (0, 640, 360));
     }
 
     #[test]
