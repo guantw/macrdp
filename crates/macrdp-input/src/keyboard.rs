@@ -13,22 +13,24 @@ struct HeldKey {
     consumed: u8,
 }
 
-const MODIFIER_KEYS: [(u16, u8); 8] = [
-    (0x38, 0x01),
-    (0x3C, 0x02), // Shift
-    (0x3B, 0x04),
-    (0x3E, 0x08), // Control
-    (0x3A, 0x10),
-    (0x3D, 0x20), // Option
-    (0x37, 0x40),
-    (0x36, 0x80), // Command
+// macOS keycode, held-state bit, and Quartz flags including the side-specific
+// NX_DEVICE*KEYMASK from IOKit's IOLLEvent.h.
+const MODIFIER_KEYS: [(u16, u8, u64); 8] = [
+    (0x38, 0x01, CGEventFlags::CGEventFlagShift.bits() | 0x0002),
+    (0x3C, 0x02, CGEventFlags::CGEventFlagShift.bits() | 0x0004),
+    (0x3B, 0x04, CGEventFlags::CGEventFlagControl.bits() | 0x0001),
+    (0x3E, 0x08, CGEventFlags::CGEventFlagControl.bits() | 0x2000),
+    (0x3A, 0x10, CGEventFlags::CGEventFlagAlternate.bits() | 0x0020),
+    (0x3D, 0x20, CGEventFlags::CGEventFlagAlternate.bits() | 0x0040),
+    (0x37, 0x40, CGEventFlags::CGEventFlagCommand.bits() | 0x0008),
+    (0x36, 0x80, CGEventFlags::CGEventFlagCommand.bits() | 0x0010),
 ];
 
 fn modifier_bit(keycode: u16) -> u8 {
     MODIFIER_KEYS
         .iter()
-        .find(|(key, _)| *key == keycode)
-        .map_or(0, |(_, bit)| *bit)
+        .find(|(key, _, _)| *key == keycode)
+        .map_or(0, |(_, bit, _)| *bit)
 }
 
 fn source_modifier(scancode: u16) -> u8 {
@@ -89,14 +91,12 @@ impl KeyboardInjector {
             & (CGEventFlags::CGEventFlagSecondaryFn
                 | CGEventFlags::CGEventFlagNumericPad
                 | CGEventFlags::CGEventFlagHelp);
-        flags.set(CGEventFlags::CGEventFlagShift, self.modifiers & 0x03 != 0);
-        flags.set(CGEventFlags::CGEventFlagControl, self.modifiers & 0x0C != 0);
-        flags.set(
-            CGEventFlags::CGEventFlagAlternate,
-            self.modifiers & 0x30 != 0,
-        );
-        flags.set(CGEventFlags::CGEventFlagCommand, self.modifiers & 0xC0 != 0);
         flags.set(CGEventFlags::CGEventFlagAlphaShift, self.caps_lock);
+        for (_, bit, modifier_flags) in MODIFIER_KEYS {
+            if self.modifiers & bit != 0 {
+                flags |= CGEventFlags::from_bits_retain(modifier_flags);
+            }
+        }
         event.set_flags(flags);
         Ok(event)
     }
@@ -214,7 +214,7 @@ impl KeyboardInjector {
         });
         // Release consumed source modifiers before pressing target modifiers.
         for pressed in [false, true] {
-            for (keycode, bit) in MODIFIER_KEYS {
+            for (keycode, bit, _) in MODIFIER_KEYS {
                 if (wanted & bit != 0) == pressed && (self.modifiers & bit != 0) != pressed {
                     events.push(self.key_event(keycode, pressed)?);
                 }
@@ -342,28 +342,24 @@ mod tests {
     #[test]
     fn modifiers_follow_remote_press_release_and_preserve_either_side() {
         let mut keyboard = KeyboardInjector::default();
-        for (left, right, flag) in [
-            (0x38, 0x3C, CGEventFlags::CGEventFlagShift),
-            (0x3B, 0x3E, CGEventFlags::CGEventFlagControl),
-            (0x3A, 0x3D, CGEventFlags::CGEventFlagAlternate),
-            (0x37, 0x36, CGEventFlags::CGEventFlagCommand),
+        for (left, right, left_flags, right_flags) in [
+            (0x38, 0x3C, 0x020002, 0x020004), // Shift
+            (0x3B, 0x3E, 0x040001, 0x042000), // Control
+            (0x3A, 0x3D, 0x080020, 0x080040), // Option
+            (0x37, 0x36, 0x100008, 0x100010), // Command
         ] {
-            assert_eq!(keyboard.key_event(left, true).unwrap().get_flags(), flag);
-            keyboard.key_event(right, true).unwrap();
-            keyboard.key_event(left, false).unwrap();
-            assert_eq!(keyboard.key_event(0x0E, true).unwrap().get_flags(), flag);
-            assert_eq!(keyboard.key_event(0x0E, false).unwrap().get_flags(), flag);
-            assert_eq!(
-                keyboard.key_event(right, false).unwrap().get_flags(),
-                CGEventFlags::empty()
-            );
+            for (key, pressed, flags) in [
+                (left, true, left_flags),
+                (right, true, left_flags | right_flags),
+                (left, false, right_flags),
+                (0x0E, true, right_flags),
+                (0x0E, false, right_flags),
+                (right, false, 0),
+            ] {
+                let event = keyboard.key_event(key, pressed).unwrap();
+                assert_eq!(event.get_flags().bits(), flags);
+            }
         }
-        keyboard.key_event(0x3B, true).unwrap();
-        keyboard.key_event(0x37, true).unwrap();
-        assert_eq!(
-            keyboard.key_event(0x03, true).unwrap().get_flags(),
-            CGEventFlags::CGEventFlagControl | CGEventFlags::CGEventFlagCommand
-        );
     }
 
     #[test]
@@ -451,6 +447,20 @@ mod tests {
             keyboard
                 .mapped_events(scan, extended, false, &mappings)
                 .unwrap();
+        }
+
+        for (scan, extended, pressed, flags) in [
+            (0x1D, false, true, 0x100008), // Left Ctrl -> left Command
+            (0x5B, true, true, 0x140009),  // Left Win -> left Control
+            (0x21, false, true, 0x140009), // F while both are held
+            (0x21, false, false, 0x140009),
+            (0x1D, false, false, 0x040001),
+            (0x5B, true, false, 0),
+        ] {
+            let events = keyboard
+                .mapped_events(scan, extended, pressed, &mappings)
+                .unwrap();
+            assert_eq!(events[0].get_flags().bits(), flags);
         }
 
         // Remapping Alt alone must not change Ctrl+V into Command+V.
