@@ -10,6 +10,8 @@ final class PrivacyPanel: NSPanel {
         isReleasedWhenClosed = false
         hidesOnDeactivate = false
         backgroundColor = color
+        // Keep the physical cover out of captures that honor window sharing.
+        sharingType = .none
         isOpaque = true
         hasShadow = false
         ignoresMouseEvents = true

@@ -63,6 +63,7 @@ struct PrivacyScreenProbe {
                             y: screen.frame.midY - 100, width: 200, height: 200),
                             color: NSColor(srgbRed: 0, green: 1, blue: 0, alpha: 1),
                             level: .floating, transparent: checkFocus)
+                        marker.sharingType = .readOnly
                         marker.orderFrontRegardless()
                         marker.display()
                         windows.append(marker)
@@ -86,7 +87,7 @@ struct PrivacyScreenProbe {
                             config.showsCursor = false
                             let image = try await SCScreenshotManager.captureImage(
                                 contentFilter: SCContentFilter(display: display, excludingWindows: []), configuration: config)
-                            let green = countPixels(image, green: true)
+                            let green = countGreenPixels(image)
                             print("display=\(display.displayID) baseline_green=\(green)/64")
                             guard green >= 60 else {
                                 print("INCONCLUSIVE: the marker was not visible before covering; no cover was shown")
@@ -102,6 +103,15 @@ struct PrivacyScreenProbe {
                     try await Task.sleep(for: .milliseconds(300))
                     var success = true
                     if !checkFocus {
+                        // A capture can omit the cover. Check the visible AppKit windows directly.
+                        for (screen, cover) in zip(screens, coversToShow) {
+                            guard cover.isVisible, cover.frame == screen.frame, cover.isOpaque,
+                                  cover.alphaValue == 1, cover.backgroundColor == .black,
+                                  cover.level == .screenSaver, cover.sharingType == .none else {
+                                print("FAIL: expected a visible black, screenshot-excluded cover for each display")
+                                finish(1)
+                            }
+                        }
                         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
                         let covers = content.windows.filter { overlayIDs.contains($0.windowID) }
                         guard covers.count == overlayIDs.count else {
@@ -114,14 +124,11 @@ struct PrivacyScreenProbe {
                             config.height = max(1, Int(640 * Double(display.height) / Double(display.width)))
                             config.scalesToFit = true
                             config.showsCursor = false
-                            let covered = try await SCScreenshotManager.captureImage(
-                                contentFilter: SCContentFilter(display: display, excludingWindows: []), configuration: config)
                             let excluded = try await SCScreenshotManager.captureImage(
                                 contentFilter: SCContentFilter(display: display, excludingWindows: covers), configuration: config)
-                            let black = countPixels(covered, green: false)
-                            let green = countPixels(excluded, green: true)
-                            let passed = black >= 60 && green >= 60
-                            print("display=\(display.displayID) local_black=\(black)/64 excluded_green=\(green)/64 passed=\(passed)")
+                            let green = countGreenPixels(excluded)
+                            let passed = green >= 60
+                            print("display=\(display.displayID) excluded_green=\(green)/64 passed=\(passed)")
                             success = success && passed
                         }
                     }
@@ -144,7 +151,7 @@ struct PrivacyScreenProbe {
         withExtendedLifetime(lifecycle) { app.run() }
     }
 
-    static func countPixels(_ image: CGImage, green: Bool) -> Int {
+    static func countGreenPixels(_ image: CGImage) -> Int {
         // Convert from the image's color space before reading channels. AppKit's
         // colorAt can reinterpret display-profile values as calibrated RGB.
         guard let patch = image.cropping(to: CGRect(x: image.width / 2 - 4,
@@ -160,9 +167,7 @@ struct PrivacyScreenProbe {
             let red = Double(pixels[offset]) / 255
             let g = Double(pixels[offset + 1]) / 255
             let blue = Double(pixels[offset + 2]) / 255
-            if green {
-                if g > 0.8 && red < 0.15 && blue < 0.15 { count += 1 }
-            } else if max(red, g, blue) < 0.05 { count += 1 }
+            if g > 0.8 && red < 0.15 && blue < 0.15 { count += 1 }
         }
         return count
     }
