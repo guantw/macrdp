@@ -282,11 +282,11 @@ impl RdpServerDisplay for MacDisplay {
         let audio_tx = self.shared_audio_tx.as_ref()
             .and_then(|shared| shared.lock().unwrap().clone());
         let target = self.display_target.borrow_and_update().clone();
-        let excluded = self.privacy_screen.refresh().await?;
-        let capturer = DesktopCapturer::new(
-            capture_config.clone(), &target, audio_tx, Arc::clone(&self.stop_requested), true, &excluded,
+        let capturer = DesktopCapturer::with_window_source(
+            capture_config.clone(), &target, audio_tx, Arc::clone(&self.stop_requested), true,
+            || self.privacy_screen.refresh(),
         ).await.map_err(|error| {
-            if !excluded.is_empty() { self.privacy_screen.failed(&error); }
+            if self.privacy_screen.state().active { self.privacy_screen.failed(&error); }
             error
         })?;
         capture_config.pixel_format = capturer.pixel_format();
@@ -769,11 +769,11 @@ impl MacDisplayUpdates {
     /// (1 fps while suppressed, else the adaptive `last_applied_fps`).
     async fn new_capturer(&mut self, target: DisplayTarget) -> Result<DesktopCapturer> {
         let audio_tx = self.shared_audio_tx.as_ref().and_then(|shared| shared.lock().unwrap().clone());
-        let excluded = self.privacy_screen.refresh().await?;
-        let mut capturer = DesktopCapturer::new(
-            self.capture_config.clone(), &target, audio_tx, Arc::clone(&self.stop_requested), false, &excluded,
+        let mut capturer = DesktopCapturer::with_window_source(
+            self.capture_config.clone(), &target, audio_tx, Arc::clone(&self.stop_requested), false,
+            || self.privacy_screen.refresh(),
         ).await.map_err(|error| {
-            if !excluded.is_empty() { self.privacy_screen.failed(&error); }
+            if self.privacy_screen.state().active { self.privacy_screen.failed(&error); }
             error
         })?;
         let fps = if self.suppressed { 1 } else { self.last_applied_fps };

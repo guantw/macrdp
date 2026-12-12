@@ -735,7 +735,7 @@ impl ScreenCapturer {
         audio_tx: Option<mpsc::Sender<AudioFrame>>,
         stop_requested: Arc<Notify>,
         display: SCDisplay,
-        excluded_window_ids: &[u32],
+        excluded_windows: &[SCWindow],
     ) -> Result<Self> {
 
         let actual_width = if config.width == 0 {
@@ -749,16 +749,6 @@ impl ScreenCapturer {
             config.height
         };
 
-        let excluded_windows = if excluded_window_ids.is_empty() {
-            Vec::new()
-        } else {
-            let content = tokio::task::spawn_blocking(shareable_content).await??;
-            let windows = content.windows().into_iter()
-                .filter(|window| excluded_window_ids.contains(&window.window_id()))
-                .collect::<Vec<_>>();
-            anyhow::ensure!(windows.len() == excluded_window_ids.len(), "Privacy windows are not available for capture exclusion");
-            windows
-        };
         let filter = SCContentFilter::create()
             .with_display(&display)
             .with_excluding_windows(&excluded_windows.iter().collect::<Vec<_>>())

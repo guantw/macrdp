@@ -3,6 +3,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use core_foundation::{base::TCFType, string::CFString, uuid::{CFUUID, CFUUIDCreateString, CFUUIDRef}};
 use core_graphics::display::CGDisplay;
+use screencapturekit::prelude::SCWindow;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, Notify};
 
@@ -161,6 +162,35 @@ pub struct DesktopCapturer {
 impl DesktopCapturer {
     pub async fn new(config: CaptureConfig, target: &DisplayTarget, audio_tx: Option<mpsc::Sender<AudioFrame>>,
         stop_requested: Arc<Notify>, wait_for_wake: bool, excluded_window_ids: &[u32]) -> Result<Self> {
+        Self::with_window_source(config, target, audio_tx, stop_requested, wait_for_wake,
+            || std::future::ready(Ok(excluded_window_ids.to_vec()))).await
+    }
+
+    /// Resolve all covers before opening any stream. During wake or mirroring,
+    /// AppKit may replace a window before ScreenCaptureKit lists its replacement.
+    pub async fn with_window_source<Fut>(
+        config: CaptureConfig, target: &DisplayTarget, audio_tx: Option<mpsc::Sender<AudioFrame>>,
+        stop_requested: Arc<Notify>, wait_for_wake: bool, mut window_ids: impl FnMut() -> Fut,
+    ) -> Result<Self>
+    where
+        Fut: std::future::Future<Output = Result<Vec<u32>>>,
+    {
+        let mut excluded_window_ids = window_ids().await?;
+        let excluded_windows = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !excluded_window_ids.is_empty() {
+                let content = tokio::task::spawn_blocking(crate::shareable_content).await??;
+                let windows: Vec<SCWindow> = content.windows().into_iter()
+                    .filter(|window| excluded_window_ids.contains(&window.window_id()))
+                    .collect();
+                if windows.len() == excluded_window_ids.len() {
+                    return Ok::<_, anyhow::Error>(windows);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                excluded_window_ids = window_ids().await?;
+            }
+            Ok(Vec::new())
+        }).await.context("Privacy windows are not available for capture exclusion")??;
+
         let layout = DesktopLayout::new(list_displays()?, target, config.width, config.height)?;
         let mut streams = Vec::new();
         let mut audio_tx = audio_tx;
@@ -175,11 +205,11 @@ impl DesktopCapturer {
             tile_config.width = area.rect.width;
             tile_config.height = area.rect.height;
             if layout.areas.len() > 1 { tile_config.pixel_format = CapturePixelFormat::Bgra; }
-            streams.push(ScreenCapturer::for_display(tile_config, audio_tx.take(), Arc::clone(&stop_requested), display, excluded_window_ids).await?);
+            streams.push(ScreenCapturer::for_display(tile_config, audio_tx.take(), Arc::clone(&stop_requested), display, &excluded_windows).await?);
         }
         let frames = (0..streams.len()).map(|_| None).collect();
         Ok(Self { layout, streams, frames, geometry: Vec::new(), config,
-            excluded_window_ids: excluded_window_ids.to_vec(), next_composite_at: tokio::time::Instant::now() })
+            excluded_window_ids, next_composite_at: tokio::time::Instant::now() })
     }
 
     pub fn geometry(&self) -> &[DisplayGeometry] { &self.geometry }
@@ -293,6 +323,36 @@ impl DesktopCapturer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "uses real ScreenCaptureKit windows and capture; requires Screen Recording permission"]
+    async fn capture_recovers_when_a_privacy_window_is_replaced() {
+        assert!(crate::check_screen_recording_permission());
+        let content = crate::shareable_content().unwrap();
+        let visible = content.windows().into_iter().find(|window| window.is_on_screen() && window.window_layer() == 0)
+            .expect("an on-screen window").window_id();
+        // The old list still contains a retired window. A partial match must
+        // neither start the stream nor fail the session before the next report.
+        let mut reported = vec![visible, 0];
+        let config = CaptureConfig { width: 640, height: 480, frame_rate: 5,
+            pixel_format: CapturePixelFormat::Bgra, show_cursor: false };
+        let mut capture = DesktopCapturer::with_window_source(
+            config.clone(), &DisplayTarget::Primary, None, Arc::new(Notify::new()), false,
+            || std::future::ready(Ok(std::mem::replace(&mut reported, vec![visible]))),
+        ).await.unwrap();
+        assert_eq!(capture.excluded_window_ids(), &[visible]);
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while let CaptureEvent::Idle = capture.next_frame().await.expect("capture stopped") {}
+        }).await.expect("no frame after the window list was updated");
+        drop(capture);
+
+        let stale = [visible, 0];
+        let missing = DesktopCapturer::new(
+            config, &DisplayTarget::Primary, None, Arc::new(Notify::new()), false, &stale,
+        );
+        let result = tokio::time::timeout(std::time::Duration::from_secs(7), missing).await.unwrap();
+        assert!(result.is_err_and(|error| error.to_string().contains("Privacy windows")));
+    }
 
     #[tokio::test]
     #[ignore = "captures real screens; run explicitly with Screen Recording permission"]
