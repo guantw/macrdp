@@ -215,7 +215,10 @@ impl RdpServerInputHandler for MacInputHandler {
             }
             return;
         }
-        if let KeyboardEvent::Pressed { code, extended } | KeyboardEvent::Released { code, extended } = event {
+        if matches!(event, KeyboardEvent::Synchronize(_)) {
+            self.held_keys.clear();
+            self.display_keys.clear();
+        } else if let KeyboardEvent::Pressed { code, extended } | KeyboardEvent::Released { code, extended } = event {
             let scan = u16::from(code) | if extended { 0x100 } else { 0 };
             let pressed = matches!(event, KeyboardEvent::Pressed { .. });
             if !pressed {
@@ -250,10 +253,7 @@ impl RdpServerInputHandler for MacInputHandler {
             KeyboardEvent::Released { code, extended } => kb.inject_mapped_key(code, extended, false, &self.keyboard_mappings.read().unwrap()),
             KeyboardEvent::UnicodePressed(ch) => kb.inject_unicode(ch, true),
             KeyboardEvent::UnicodeReleased(ch) => kb.inject_unicode(ch, false),
-            KeyboardEvent::Synchronize(flags) => {
-                kb.synchronize(flags.bits() & 0x04 != 0); // RDP CAPS_LOCK toggle
-                Ok(())
-            }
+            KeyboardEvent::Synchronize(flags) => kb.synchronize(flags.bits() & 0x04 != 0),
         };
 
         if let Err(e) = result {
@@ -273,6 +273,7 @@ impl RdpServerInputHandler for MacInputHandler {
 
     fn mouse(&mut self, event: MouseEvent) {
         let Some(m) = &mut self.mouse else { return };
+        m.set_keyboard_modifiers(self.keyboard.as_ref());
 
         let result = match event {
             MouseEvent::Move { x, y } => {

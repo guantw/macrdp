@@ -1,9 +1,14 @@
 use anyhow::Result;
-use core_graphics::event::{CGEvent, CGEventTapLocation, CGEventType, CGMouseButton, EventField};
+use core_graphics::event::{
+    CGEvent, CGEventFlags, CGEventTapLocation, CGEventType, CGMouseButton, EventField,
+};
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 use core_graphics::geometry::CGPoint;
 use foreign_types::ForeignType;
 use std::time::{Duration, Instant};
+
+use crate::keyboard::CONTROL_COMMAND_FLAGS;
+use crate::KeyboardInjector;
 
 extern "C" {
     fn CGEventCreateScrollWheelEvent2(
@@ -81,6 +86,8 @@ struct LastClick {
 /// Per-connection mouse state needed to synthesize correct CGEvents.
 #[derive(Debug, Default)]
 struct MouseState {
+    /// Mapped keys at the time of this pointer event, if a keyboard is available.
+    keyboard_modifiers: Option<CGEventFlags>,
     /// Bitset of currently held buttons (see `MouseButton::bit`).
     pressed: u8,
     last_click: Option<LastClick>,
@@ -129,6 +136,20 @@ impl MouseInjector {
             .map_err(|_| anyhow::anyhow!("Failed to create CGEventSource"))
     }
 
+    pub fn set_keyboard_modifiers(&mut self, keyboard: Option<&KeyboardInjector>) {
+        self.state.keyboard_modifiers = keyboard.map(KeyboardInjector::modifier_flags);
+    }
+
+    pub(crate) fn apply_modifiers(&self, event: &CGEvent) {
+        // HID can still report the previous chord after the remote key-up.
+        // Replace both aggregate and side flags before posting pointer events.
+        if let Some(held) = self.state.keyboard_modifiers {
+            let mut flags = event.get_flags();
+            flags.remove(CONTROL_COMMAND_FLAGS);
+            event.set_flags(flags | (held & CONTROL_COMMAND_FLAGS));
+        }
+    }
+
     /// Highest-priority held button, if any (Left > Right > Middle).
     fn held_button(&self) -> Option<MouseButton> {
         [MouseButton::Left, MouseButton::Right, MouseButton::Middle]
@@ -153,6 +174,7 @@ impl MouseInjector {
             }
         }
 
+        self.apply_modifiers(&event);
         event.post(CGEventTapLocation::HID);
         tracing::trace!(x, y, ?event_type, "Mouse moved");
         Ok(())
@@ -181,6 +203,7 @@ impl MouseInjector {
         event.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, click_count);
         event.set_integer_value_field(EventField::MOUSE_EVENT_BUTTON_NUMBER, button.cg() as i64);
 
+        self.apply_modifiers(&event);
         event.post(CGEventTapLocation::HID);
         tracing::trace!(?button, pressed, x, y, click_count, "Mouse button event");
         Ok(())
@@ -206,6 +229,7 @@ impl MouseInjector {
                 return Err(anyhow::anyhow!("Failed to create scroll event"));
             }
             let event = CGEvent::from_ptr(event_ref);
+            self.apply_modifiers(&event);
             event.post(CGEventTapLocation::HID);
         }
         tracing::trace!(vertical_units, horizontal_units, lines_v, lines_h, "Mouse scroll");

@@ -13,17 +13,25 @@ struct HeldKey {
     consumed: u8,
 }
 
-// macOS keycode, held-state bit, and Quartz flags including the side-specific
-// NX_DEVICE*KEYMASK from IOKit's IOLLEvent.h.
+// Include the side-specific NX_DEVICE*KEYMASK bits from IOKit's IOLLEvent.h.
+const LEFT_CONTROL: u64 = CGEventFlags::CGEventFlagControl.bits() | 0x0001;
+const RIGHT_CONTROL: u64 = CGEventFlags::CGEventFlagControl.bits() | 0x2000;
+const LEFT_COMMAND: u64 = CGEventFlags::CGEventFlagCommand.bits() | 0x0008;
+const RIGHT_COMMAND: u64 = CGEventFlags::CGEventFlagCommand.bits() | 0x0010;
+pub(crate) const CONTROL_COMMAND_FLAGS: CGEventFlags = CGEventFlags::from_bits_retain(
+    LEFT_CONTROL | RIGHT_CONTROL | LEFT_COMMAND | RIGHT_COMMAND,
+);
+
+// macOS keycode, held-state bit, and Quartz flags.
 const MODIFIER_KEYS: [(u16, u8, u64); 8] = [
     (0x38, 0x01, CGEventFlags::CGEventFlagShift.bits() | 0x0002),
     (0x3C, 0x02, CGEventFlags::CGEventFlagShift.bits() | 0x0004),
-    (0x3B, 0x04, CGEventFlags::CGEventFlagControl.bits() | 0x0001),
-    (0x3E, 0x08, CGEventFlags::CGEventFlagControl.bits() | 0x2000),
+    (0x3B, 0x04, LEFT_CONTROL),
+    (0x3E, 0x08, RIGHT_CONTROL),
     (0x3A, 0x10, CGEventFlags::CGEventFlagAlternate.bits() | 0x0020),
     (0x3D, 0x20, CGEventFlags::CGEventFlagAlternate.bits() | 0x0040),
-    (0x37, 0x40, CGEventFlags::CGEventFlagCommand.bits() | 0x0008),
-    (0x36, 0x80, CGEventFlags::CGEventFlagCommand.bits() | 0x0010),
+    (0x37, 0x40, LEFT_COMMAND),
+    (0x36, 0x80, RIGHT_COMMAND),
 ];
 
 fn modifier_bit(keycode: u16) -> u8 {
@@ -92,17 +100,18 @@ impl KeyboardInjector {
                 | CGEventFlags::CGEventFlagNumericPad
                 | CGEventFlags::CGEventFlagHelp);
         flags.set(CGEventFlags::CGEventFlagAlphaShift, self.caps_lock);
+        event.set_flags(flags | self.modifier_flags());
+        Ok(event)
+    }
+
+    pub(crate) fn modifier_flags(&self) -> CGEventFlags {
+        let mut flags = CGEventFlags::empty();
         for (_, bit, modifier_flags) in MODIFIER_KEYS {
             if self.modifiers & bit != 0 {
                 flags |= CGEventFlags::from_bits_retain(modifier_flags);
             }
         }
-        event.set_flags(flags);
-        Ok(event)
-    }
-
-    pub fn synchronize(&mut self, caps_lock: bool) {
-        self.caps_lock = caps_lock;
+        flags
     }
 
     /// Inject a key press or release event
@@ -223,7 +232,7 @@ impl KeyboardInjector {
         Ok(())
     }
 
-    fn release_events(&mut self) -> Result<Vec<CGEvent>> {
+    fn synchronize_events(&mut self, caps_lock: bool) -> Result<Vec<CGEvent>> {
         let mut events = Vec::new();
         let held = std::mem::take(&mut self.held);
         let keys: std::collections::BTreeSet<_> = held.values().map(|key| key.keycode).collect();
@@ -233,25 +242,28 @@ impl KeyboardInjector {
             }
         }
         self.sync_modifiers(&mut events)?;
-        self.caps_lock = false;
+        self.caps_lock = caps_lock;
         self.caps_lock_down = false;
         Ok(events)
     }
 
+    /// RDP synchronization resets all keys to up. The client then resends
+    /// presses for the keys it still holds.
+    pub fn synchronize(&mut self, caps_lock: bool) -> Result<()> {
+        for event in self.synchronize_events(caps_lock)? {
+            event.post(CGEventTapLocation::HID);
+        }
+        Ok(())
+    }
+
     /// Stop held output when entering/leaving the recorder without changing lock state.
     pub fn release_for_recording(&mut self) -> Result<()> {
-        let caps_lock = self.caps_lock;
-        let result = self.release_all();
-        self.caps_lock = caps_lock;
-        result
+        self.synchronize(self.caps_lock)
     }
 
     /// Release injected keys when a connection ends, including mapped modifiers.
     pub fn release_all(&mut self) -> Result<()> {
-        for event in self.release_events()? {
-            event.post(CGEventTapLocation::HID);
-        }
-        Ok(())
+        self.synchronize(false)
     }
 
     /// Inject a unicode character press/release
@@ -378,12 +390,12 @@ mod tests {
             keyboard.key_event(0x0E, true).unwrap().get_flags(),
             CGEventFlags::empty()
         );
-        keyboard.synchronize(true);
+        keyboard.synchronize_events(true).unwrap();
         assert_eq!(
             keyboard.key_event(0x0E, true).unwrap().get_flags(),
             CGEventFlags::CGEventFlagAlphaShift
         );
-        keyboard.synchronize(false);
+        keyboard.synchronize_events(false).unwrap();
         assert_eq!(
             keyboard.key_event(0x0E, true).unwrap().get_flags(),
             CGEventFlags::empty()
@@ -449,6 +461,14 @@ mod tests {
                 .unwrap();
         }
 
+        let mut mouse = crate::MouseInjector::new().unwrap();
+        let click = CGEvent::new_mouse_event(
+            CGEventSource::new(CGEventSourceStateID::HIDSystemState).unwrap(),
+            core_graphics::event::CGEventType::LeftMouseDown,
+            core_graphics::geometry::CGPoint::new(0.0, 0.0),
+            core_graphics::event::CGMouseButton::Left,
+        )
+        .unwrap();
         for (scan, extended, pressed, flags) in [
             (0x1D, false, true, 0x100008), // Left Ctrl -> left Command
             (0x5B, true, true, 0x140009),  // Left Win -> left Control
@@ -461,7 +481,26 @@ mod tests {
                 .mapped_events(scan, extended, pressed, &mappings)
                 .unwrap();
             assert_eq!(events[0].get_flags().bits(), flags);
+
+            // Simulate HID lag on press and release, preserving unrelated left Option.
+            let inherited = if pressed { 0 } else { 0x140009 };
+            click.set_flags(CGEventFlags::from_bits_retain(inherited | 0x080020));
+            mouse.set_keyboard_modifiers(Some(&keyboard));
+            mouse.apply_modifiers(&click);
+            assert_eq!(click.get_flags().bits(), flags | 0x080020);
         }
+
+        // Left Ctrl's key-up was lost after Ctrl+Win. The client synchronizes
+        // before sending further keys, without another Ctrl press or release.
+        keyboard.mapped_events(0x1D, false, true, &mappings).unwrap();
+        keyboard.mapped_events(0x5B, true, true, &mappings).unwrap();
+        keyboard.mapped_events(0x5B, true, false, &mappings).unwrap();
+        let released = keyboard.synchronize_events(false).unwrap();
+        assert_eq!(codes(&released), [0x37]);
+        assert_eq!(released[0].get_flags(), CGEventFlags::empty());
+        let letter = keyboard.mapped_events(0x2E, false, true, &mappings).unwrap();
+        assert_eq!(letter[0].get_flags(), CGEventFlags::empty());
+        keyboard.mapped_events(0x2E, false, false, &mappings).unwrap();
 
         // Remapping Alt alone must not change Ctrl+V into Command+V.
         let mappings = KeyboardMappings::try_from(vec![
@@ -628,13 +667,13 @@ mod tests {
         assert_eq!(codes(&unmapped), [0x73]);
         keyboard.mapped_events(0x47, true, false, &defaults).unwrap();
         keyboard.mapped_events(0x47, true, true, &second).unwrap();
-        let disconnected = keyboard.release_events().unwrap();
+        let disconnected = keyboard.synchronize_events(false).unwrap();
         assert_eq!(codes(&disconnected), [0x7C, 0x3A]);
         assert_eq!(
             modifiers(disconnected.last().unwrap()),
             CGEventFlags::empty()
         );
-        assert!(keyboard.release_events().unwrap().is_empty());
+        assert!(keyboard.synchronize_events(false).unwrap().is_empty());
         let next_session = keyboard.mapped_events(0x12, false, true, &second).unwrap();
         assert_eq!(modifiers(&next_session[0]), CGEventFlags::empty());
     }
