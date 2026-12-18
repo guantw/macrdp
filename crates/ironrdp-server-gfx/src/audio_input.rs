@@ -1,5 +1,5 @@
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ironrdp_core::{
     decode, encode_vec, impl_as_any, Decode, Encode, EncodeResult, ReadCursor, WriteCursor,
@@ -37,6 +37,88 @@ const OPEN_REPLY: u8 = 4;
 const DATA: u8 = 6;
 const FORMAT_CHANGE: u8 = 7;
 
+// Ten milliseconds on the 48 kHz wire, independent of the capture rate.
+const MONO_48K_FRAMES: u32 = 480;
+
+#[derive(Default)]
+struct InputRecovery {
+    alternatives: Vec<(u32, AudioFormat)>,
+    pending: Option<(u32, AudioFormat)>,
+    first: Option<Instant>,
+    packets: u32,
+    bytes: u64,
+    // The virtual device stays open at 48 kHz mono while the wire format changes.
+    previous: Option<i32>,
+    phase: u32,
+    mono: Vec<u8>,
+}
+
+impl InputRecovery {
+    fn observe(&mut self, format: &AudioFormat, bytes: usize, now: Instant) -> Option<u32> {
+        let expected = MONO_48K_FRAMES * u32::from(format.n_block_align);
+        if self.first.is_none() && bytes != expected as usize {
+            tracing::warn!(
+                expected_bytes = expected,
+                received_bytes = bytes,
+                rate = format.n_samples_per_sec,
+                channels = format.n_channels,
+                alternatives = self.alternatives.len(),
+                "First remote microphone packet differs from the requested size"
+            );
+        }
+        let elapsed = now.duration_since(*self.first.get_or_insert(now));
+        if self.pending.is_some() || self.alternatives.is_empty() {
+            return None;
+        }
+        // A short packet alone is harmless if the client sends more often.
+        if bytes >= expected as usize {
+            self.alternatives.clear();
+            return None;
+        }
+        self.packets += 1;
+        self.bytes += bytes as u64;
+        if self.packets < 32 || elapsed < Duration::from_millis(400) {
+            return None;
+        }
+        let bytes_per_second = self.bytes as f64 / elapsed.as_secs_f64();
+        if bytes_per_second >= f64::from(format.n_avg_bytes_per_sec) * 0.75 {
+            self.alternatives.clear();
+            return None;
+        }
+        let (index, next) = self.alternatives.pop()?;
+        tracing::warn!(
+            expected_bytes = expected,
+            received_bytes = bytes,
+            bytes_per_second,
+            rate = next.n_samples_per_sec,
+            channels = next.n_channels,
+            "Remote microphone is undersupplied, requesting another negotiated PCM format"
+        );
+        self.pending = Some((index, next));
+        Some(index)
+    }
+
+    fn convert(&mut self, format: &AudioFormat, data: &[u8]) -> &[u8] {
+        self.mono.clear();
+        for frame in data.chunks_exact(usize::from(format.n_block_align)) {
+            let mut sample = i32::from(i16::from_le_bytes([frame[0], frame[1]]));
+            if format.n_channels == 2 {
+                sample = (sample + i32::from(i16::from_le_bytes([frame[2], frame[3]]))) / 2;
+            }
+            // Carry both interpolation endpoints and fractional time across packets.
+            let last = self.previous.replace(sample).unwrap_or(sample);
+            while self.phase < 48_000 {
+                let weight = self.phase as i32;
+                let value = (last * (48_000 - weight) + sample * weight) / 48_000;
+                self.mono.extend_from_slice(&(value as i16).to_le_bytes());
+                self.phase += format.n_samples_per_sec;
+            }
+            self.phase -= 48_000;
+        }
+        &self.mono
+    }
+}
+
 enum State {
     Version,
     Formats,
@@ -50,6 +132,7 @@ struct Channel {
     id: Option<u32>,
     state: State,
     formats: Vec<AudioFormat>,
+    recovery: Option<InputRecovery>,
     sink: Box<dyn AudioInputSink>,
     peer: Option<Socket>,
 }
@@ -76,6 +159,7 @@ impl DvcProcessor for InputChannel {
         let mut c = self.0.lock().unwrap();
         c.id = Some(id);
         c.state = State::Version;
+        c.recovery = None;
         Ok(vec![Box::new(ControlPdu(vec![VERSION, 1, 0, 0, 0]))])
     }
 
@@ -100,23 +184,47 @@ impl DvcProcessor for InputChannel {
             }
             (State::Formats, FORMATS) if body.len() >= 8 => {
                 let mut formats = ReadCursor::new(&body[8..]);
-                for index in 0..first_word.unwrap() {
-                    let Ok(format) = AudioFormat::decode(&mut formats) else {
-                        break;
-                    };
-                    if !c.formats.contains(&format) {
-                        continue;
-                    }
-                    reply.push(OPEN);
-                    reply.extend_from_slice(&(format.n_samples_per_sec / 50).to_le_bytes());
-                    reply.extend_from_slice(&index.to_le_bytes());
-                    reply.extend(encode_vec(&format).map_err(|e| ironrdp_pdu::encode_err!(e))?);
-                    c.state = State::Opening { index, format };
-                    break;
-                }
-                if reply.is_empty() {
+                let mut accepted = (0..first_word.unwrap())
+                    .map_while(|index| AudioFormat::decode(&mut formats).ok().map(|f| (index, f)))
+                    .filter(|(_, f)| c.formats.contains(f));
+                let Some((index, format)) = accepted.next() else {
                     c.state = State::Closed;
-                }
+                    return Ok(Vec::new());
+                };
+                let mut capture = &format;
+                let frames = if (format.n_samples_per_sec, format.n_channels) == (48_000, 1) {
+                    // Keep the client's indices, including any unsupported formats it skipped.
+                    let mut alternatives: Vec<_> = accepted.filter(|(_, f)| f != &format).collect();
+                    alternatives.sort_by_key(|(_, f)| match (f.n_samples_per_sec, f.n_channels) {
+                        (44_100, 2) => 4,
+                        (48_000, 2) => 3,
+                        (44_100, 1) => 2,
+                        (16_000, 1) => 1,
+                        _ => 0,
+                    });
+                    let recovery = c.recovery.insert(InputRecovery {
+                        alternatives,
+                        ..Default::default()
+                    });
+                    // Some Windows clients send only 261 mono frames per 10 ms
+                    // when asked to capture at 48 kHz mono. OPEN can request
+                    // 44.1 kHz stereo capture while keeping the mono wire index.
+                    if let Some((_, stereo)) = recovery
+                        .alternatives
+                        .iter()
+                        .find(|(_, f)| (f.n_samples_per_sec, f.n_channels) == (44_100, 2))
+                    {
+                        capture = stereo;
+                    }
+                    capture.n_samples_per_sec / 100
+                } else {
+                    format.n_samples_per_sec / 50
+                };
+                reply.push(OPEN);
+                reply.extend_from_slice(&frames.to_le_bytes());
+                reply.extend_from_slice(&index.to_le_bytes());
+                reply.extend(encode_vec(capture).map_err(|e| ironrdp_pdu::encode_err!(e))?);
+                c.state = State::Opening { index, format };
             }
             (State::Opening { index, format }, FORMAT_CHANGE) if first_word == Some(*index) => {
                 c.state = State::Confirmed(format.clone());
@@ -129,6 +237,19 @@ impl DvcProcessor for InputChannel {
             (State::Opening { .. } | State::Confirmed(_), OPEN_REPLY) => {
                 tracing::debug!(?first_word, "Remote microphone did not open");
                 c.state = State::Closed;
+            }
+            (State::Streaming(_), FORMAT_CHANGE) => {
+                if let Some(recovery) = &mut c.recovery {
+                    if let Some((_, format)) =
+                        recovery.pending.take_if(|(i, _)| Some(*i) == first_word)
+                    {
+                        c.state = State::Streaming(format);
+                        *recovery = InputRecovery {
+                            alternatives: std::mem::take(&mut recovery.alternatives),
+                            ..Default::default()
+                        };
+                    }
+                }
             }
             (State::Streaming(format), DATA)
                 if !body.is_empty() && body.len() % usize::from(format.n_block_align) == 0 =>
@@ -150,8 +271,22 @@ impl DvcProcessor for InputChannel {
                         tracing::warn!(%error, "Could not enable TCP keepalive for the remote microphone");
                     }
                 }
-                c.sink
-                    .write(format.n_samples_per_sec, format.n_channels, body);
+                if let Some(recovery) = &mut c.recovery {
+                    if let Some(index) = recovery.observe(format, body.len(), Instant::now()) {
+                        reply.push(FORMAT_CHANGE);
+                        reply.extend_from_slice(&index.to_le_bytes());
+                    }
+                    // MS-RDPEAI keeps the old format until the client confirms the change.
+                    let pcm = if (format.n_samples_per_sec, format.n_channels) == (48_000, 1) {
+                        body
+                    } else {
+                        recovery.convert(format, body)
+                    };
+                    c.sink.write(48_000, 1, pcm);
+                } else {
+                    c.sink
+                        .write(format.n_samples_per_sec, format.n_channels, body);
+                }
             }
             _ => {}
         }
@@ -209,6 +344,7 @@ impl AudioInputDvc {
             id: None,
             state: State::Closed,
             formats,
+            recovery: None,
             sink: input,
             peer,
         })));
@@ -255,8 +391,47 @@ mod tests {
     use super::*;
     use ironrdp_dvc::pdu::{
         CapabilitiesResponsePdu, CapsVersion, ClosePdu, CreateResponsePdu, CreationStatus, DataPdu,
-        DrdynvcDataPdu,
+        DrdynvcDataPdu, DrdynvcServerPdu,
     };
+    use ironrdp_pdu::rdp::vc::ChannelPduHeader;
+    use ironrdp_svc::StaticVirtualChannel;
+
+    #[test]
+    fn short_packets_only_trigger_recovery_when_audio_falls_behind() {
+        let mono = AudioFormat {
+            format: WaveFormat::PCM,
+            n_channels: 1,
+            n_samples_per_sec: 48_000,
+            n_avg_bytes_per_sec: 96_000,
+            n_block_align: 2,
+            bits_per_sample: 16,
+            data: None,
+        };
+        let stereo = AudioFormat {
+            n_channels: 2,
+            n_samples_per_sec: 44_100,
+            n_avg_bytes_per_sec: 176_400,
+            n_block_align: 4,
+            ..mono.clone()
+        };
+        let start = Instant::now();
+        for (interval, expected) in [(5, None), (10, Some(2))] {
+            let mut recovery = InputRecovery {
+                alternatives: vec![(2, stereo.clone())],
+                ..Default::default()
+            };
+            let request = (0..100).find_map(|i| {
+                recovery.observe(&mono, 522, start + Duration::from_millis(interval * i))
+            });
+            assert_eq!(request, expected);
+        }
+        // Two unequal packets must still give exactly 10 ms of mono output.
+        let mut recovery = InputRecovery::default();
+        let data = [0, 64, 0, 32].repeat(441);
+        let mut output = recovery.convert(&stereo, &data[..400]).to_vec();
+        output.extend_from_slice(recovery.convert(&stereo, &data[400..]));
+        assert_eq!(output, [0, 48].repeat(480));
+    }
 
     #[test]
     fn only_negotiated_pcm_reaches_input_and_channel_close_releases_it() {
@@ -314,10 +489,24 @@ mod tests {
         };
         send(vec![VERSION, 1, 0, 0, 0]);
         // One 48 kHz mono PCM WAVEFORMATEX, as sent by a recording client.
-        send(vec![
+        let mut formats = vec![
             FORMATS, 1, 0, 0, 0, 27, 0, 0, 0, 1, 0, 1, 0, 0x80, 0xbb, 0, 0, 0, 0x77, 1, 0, 2, 0,
             16, 0, 0, 0,
-        ]);
+        ];
+        let open = send(formats.clone());
+        let chunks = StaticVirtualChannel::chunkify(open).unwrap();
+        let mut cursor = ReadCursor::new(chunks[0].filled());
+        ChannelPduHeader::decode(&mut cursor).unwrap();
+        let DrdynvcServerPdu::Data(DrdynvcDataPdu::Data(pdu)) =
+            DrdynvcServerPdu::decode(&mut cursor).unwrap()
+        else {
+            panic!("expected audio input OPEN");
+        };
+        let mut open = ReadCursor::new(pdu.data());
+        assert_eq!(open.read_u8(), OPEN);
+        assert_eq!(open.read_u32(), 480);
+        assert_eq!(open.read_u32(), 0);
+        assert_eq!(open.remaining(), &formats[9..]);
         send(vec![DATA, 10, 0]); // before the device has opened
         send(vec![FORMAT_CHANGE, 0, 0, 0, 0]);
         send(vec![OPEN_REPLY, 0, 0, 0, 0]);
@@ -330,8 +519,30 @@ mod tests {
             .unwrap();
         assert_eq!(received.lock().unwrap().closes, 1);
         svc.close_input();
+
+        // On reconnect the client offers 44.1 kHz stereo capture.
+        // The wire index and incoming samples remain 48 kHz mono.
+        let mut input = svc.input;
+        input.start(1).unwrap();
+        input.process(1, &[VERSION, 1, 0, 0, 0]).unwrap();
+        let stereo = [
+            1, 0, 2, 0, 0x44, 0xac, 0, 0, 0x10, 0xb1, 2, 0, 4, 0, 16, 0, 0, 0,
+        ];
+        formats[1] = 2;
+        formats[5] = 45;
+        formats.extend(stereo);
+        let reply = input.process(1, &formats).unwrap();
+        let bytes = encode_vec(reply[0].as_ref()).unwrap();
+        let mut open = ReadCursor::new(&bytes);
+        assert_eq!(open.read_u8(), OPEN);
+        assert_eq!(open.read_u32(), 441);
+        assert_eq!(open.read_u32(), 0);
+        assert_eq!(open.remaining(), stereo);
+        input.process(1, &[FORMAT_CHANGE, 0, 0, 0, 0]).unwrap();
+        input.process(1, &[OPEN_REPLY, 0, 0, 0, 0]).unwrap();
+        input.process(1, &[DATA, 21, 0]).unwrap();
         let result = received.lock().unwrap();
-        assert_eq!(result.samples, [42, 0, 84, 0]);
+        assert_eq!(result.samples, [42, 0, 84, 0, 21, 0]);
         assert_eq!(result.closes, 1);
     }
 }
