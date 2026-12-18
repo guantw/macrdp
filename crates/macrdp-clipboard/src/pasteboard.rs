@@ -179,37 +179,24 @@ impl PasteboardBridge {
     /// Write file URLs to the pasteboard.
     ///
     /// Returns the new change count, or -1 on failure.
-    /// Currently writes only the first file URL (multi-file requires NSURL writeObjects).
     pub fn write_file_urls(&self, paths: &[PathBuf]) -> i64 {
-        use objc2_app_kit::NSPasteboardTypeFileURL;
+        Self::write_urls_to(&NSPasteboard::generalPasteboard(), paths)
+    }
 
-        if paths.is_empty() {
+    fn write_urls_to(pb: &NSPasteboard, paths: &[PathBuf]) -> i64 {
+        use objc2::runtime::ProtocolObject;
+        use objc2_foundation::{NSArray, NSURL};
+
+        let urls = paths.iter().map(|path| {
+            NSURL::from_file_path(path).map(ProtocolObject::from_retained)
+        }).collect::<Option<Vec<_>>>();
+        let Some(urls) = urls.filter(|urls| !urls.is_empty()) else { return -1 };
+        pb.clearContents();
+        if !pb.writeObjects(&NSArray::from_retained_slice(&urls)) {
+            warn!("pasteboard: failed to write file URLs");
             return -1;
         }
-
-        let pb = NSPasteboard::generalPasteboard();
-        let change_count = pb.clearContents();
-
-        let file_url_type: &NSString = unsafe { NSPasteboardTypeFileURL };
-
-        let url = format!("file://{}", paths[0].display());
-        let ns_str = NSString::from_str(&url);
-        if !pb.setString_forType(&ns_str, file_url_type) {
-            warn!(
-                "pasteboard: failed to write file URL: {}",
-                paths[0].display()
-            );
-            return -1;
-        }
-
-        if paths.len() > 1 {
-            warn!(
-                count = paths.len(),
-                "Multiple files received but only first written to pasteboard (multi-file paste not yet supported)"
-            );
-        }
-
-        change_count as i64
+        pb.changeCount() as i64
     }
 
     /// Write a plain-text string to the pasteboard.
@@ -269,41 +256,7 @@ impl Default for PasteboardBridge {
 
 /// Convert a `file://` URL string into a `PathBuf`.
 fn file_url_str_to_path(url: &str) -> Option<PathBuf> {
-    if let Some(path) = url.strip_prefix("file://") {
-        // Percent-decode the path.
-        let decoded = percent_decode(path);
-        Some(PathBuf::from(decoded))
-    } else {
-        None
-    }
-}
-
-/// Minimal percent-decoder for file paths (handles %XX escapes).
-fn percent_decode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(h), Some(l)) = (hex_digit(bytes[i + 1]), hex_digit(bytes[i + 2])) {
-                out.push((h * 16 + l) as char);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i] as char);
-        i += 1;
-    }
-    out
-}
-
-fn hex_digit(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
+    objc2_foundation::NSURL::URLWithString(&NSString::from_str(url))?.to_file_path()
 }
 
 /// Convert raw TIFF bytes to PNG bytes using the `image` crate.
@@ -315,4 +268,28 @@ fn tiff_to_png(tiff: &[u8]) -> anyhow::Result<Vec<u8>> {
     let mut out = Vec::new();
     img.write_to(&mut Cursor::new(&mut out), ImageFormat::Png)?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pasteboard_contains_each_file_url_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = [dir.path().join("一 #1.txt"), dir.path().join("second.txt")];
+        for path in &paths { std::fs::write(path, b"").unwrap(); }
+        // A private pasteboard exercises AppKit without touching the user's clipboard.
+        let pb = NSPasteboard::pasteboardWithUniqueName();
+        let count = PasteboardBridge::write_urls_to(&pb, &paths);
+        let items = pb.pasteboardItems().unwrap();
+        let urls = (0..items.count()).map(|i| {
+            let url = items.objectAtIndex(i).stringForType(unsafe { objc2_app_kit::NSPasteboardTypeFileURL })?;
+            file_url_str_to_path(&url.to_string())
+        }).collect::<Option<Vec<_>>>();
+        // SAFETY: releaseGlobally takes no arguments and releases this uniquely named board.
+        unsafe { let _: () = objc2::msg_send![&*pb, releaseGlobally]; }
+        assert!(count >= 0);
+        assert_eq!(urls.unwrap(), paths);
+    }
 }

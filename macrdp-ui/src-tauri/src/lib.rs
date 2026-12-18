@@ -17,7 +17,10 @@ pub fn run() {
     // Load UI config early to get log level
     let ui_config = ui_config::UiConfig::load().unwrap_or_default();
     let log_level = ui_config.log_level.clone();
-    let filter = format!("macrdp_ui={log_level},macrdp_core={log_level},{log_level}");
+    let mut filter = format!("macrdp_ui={log_level},macrdp_core={log_level},{log_level}");
+    if log_level == "warn" {
+        filter.push_str(",clipboard_files=info");
+    }
 
     // Initialize log file + tracing with log bridge layer
     let log_path = macrdp_core::init_log_file();

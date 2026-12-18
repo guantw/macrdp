@@ -1,5 +1,6 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
 
 use ironrdp_cliprdr::pdu::*;
@@ -14,12 +15,21 @@ enum RequestKind {
 
 type StreamMapping = (u32, RequestKind);
 
+const CHUNK_SIZE: u32 = 1024 * 1024;
+
+struct IncomingFile {
+    // Separate directories also preserve identically named files from different folders.
+    directory: tempfile::TempDir,
+    received: u64,
+}
+
 pub struct FileTransferManager {
     local_files: Vec<PathBuf>,
     incoming_descriptors: Vec<FileDescriptor>,
-    incoming_data: HashMap<u32, Vec<u8>>,
-    incoming_complete: HashSet<u32>,
+    incoming_files: HashMap<u32, IncomingFile>,
+    published: Vec<tempfile::TempDir>,
     stream_to_index: HashMap<u32, StreamMapping>,
+    unidentified_failures: usize,
     temp_dir: PathBuf,
     max_file_size: u64,
     locked: bool,
@@ -32,9 +42,10 @@ impl FileTransferManager {
         Self {
             local_files: Vec::new(),
             incoming_descriptors: Vec::new(),
-            incoming_data: HashMap::new(),
-            incoming_complete: HashSet::new(),
+            incoming_files: HashMap::new(),
+            published: Vec::new(),
             stream_to_index: HashMap::new(),
+            unidentified_failures: 0,
             temp_dir,
             max_file_size,
             locked: false,
@@ -72,7 +83,7 @@ impl FileTransferManager {
         let stream_id = request.stream_id;
 
         let Some(path) = self.local_files.get(index as usize) else {
-            tracing::warn!(index, "File contents request for invalid file index");
+            tracing::warn!(index, stream_id, "CLIPRDR invalid Mac file index");
             return FileContentsResponse::new_error(stream_id);
         };
 
@@ -81,17 +92,17 @@ impl FileTransferManager {
                 Ok(meta) => {
                     if meta.len() > self.max_file_size {
                         tracing::warn!(
-                            path = %path.display(),
+                            index, stream_id,
                             size = meta.len(),
                             max = self.max_file_size,
-                            "File exceeds size limit"
+                            "CLIPRDR Mac file exceeds size limit"
                         );
                         return FileContentsResponse::new_error(stream_id);
                     }
                     FileContentsResponse::new_size_response(stream_id, meta.len())
                 }
                 Err(e) => {
-                    tracing::warn!(path = %path.display(), error = %e, "Failed to read file metadata");
+                    tracing::warn!(index, stream_id, error = %e, "CLIPRDR failed to read Mac file metadata");
                     FileContentsResponse::new_error(stream_id)
                 }
             }
@@ -100,124 +111,156 @@ impl FileTransferManager {
             {
                 Ok(data) => FileContentsResponse::new_data_response(stream_id, data),
                 Err(e) => {
-                    tracing::warn!(path = %path.display(), error = %e, "Failed to read file range");
+                    tracing::warn!(index, stream_id, error = %e, "CLIPRDR failed to read Mac file range");
                     FileContentsResponse::new_error(stream_id)
                 }
             }
         } else {
-            tracing::warn!("Unknown FileContentsRequest flags");
+            tracing::warn!(index, stream_id, "CLIPRDR unknown file contents request flags");
             FileContentsResponse::new_error(stream_id)
         }
     }
 
     pub fn set_incoming_descriptors(&mut self, descriptors: Vec<FileDescriptor>) {
-        self.incoming_data.clear();
-        self.incoming_complete.clear();
+        if !self.stream_to_index.is_empty() {
+            tracing::warn!(pending = self.stream_to_index.len(), "CLIPRDR new copy interrupted incoming files");
+        }
+        self.incoming_files.clear();
         self.stream_to_index.clear();
+        self.unidentified_failures = 0;
         self.incoming_descriptors = descriptors;
     }
 
     pub fn generate_contents_requests(&mut self) -> Vec<FileContentsRequest> {
-        let mut requests = Vec::new();
-
-        for (index, desc) in self.incoming_descriptors.iter().enumerate() {
-            let size_stream = self.next_stream_id;
-            self.next_stream_id += 1;
-            self.stream_to_index
-                .insert(size_stream, (index as u32, RequestKind::Size));
-
-            requests.push(FileContentsRequest {
-                stream_id: size_stream,
-                index: index as u32,
-                flags: FileContentsFlags::SIZE,
-                position: 0,
-                requested_size: 8,
-                data_id: None,
-            });
-
-            let data_stream = self.next_stream_id;
-            self.next_stream_id += 1;
-            self.stream_to_index
-                .insert(data_stream, (index as u32, RequestKind::Data));
-
-            let size = desc.file_size.unwrap_or(0) as u32;
-            requests.push(FileContentsRequest {
-                stream_id: data_stream,
-                index: index as u32,
-                flags: FileContentsFlags::DATA,
-                position: 0,
-                requested_size: size,
-                data_id: None,
-            });
-        }
-
-        requests
+        (0..self.incoming_descriptors.len())
+            .filter_map(|index| self.next_request(index as u32))
+            .collect()
     }
 
-    pub fn handle_contents_response(&mut self, response: &FileContentsResponse<'_>) {
-        let stream_id = response.stream_id();
-        let Some(&(file_index, kind)) = self.stream_to_index.get(&stream_id) else {
-            tracing::warn!(stream_id, "Unknown stream_id in file contents response");
-            return;
+    fn next_request(&mut self, index: u32) -> Option<FileContentsRequest> {
+        let desc = &self.incoming_descriptors[index as usize];
+        let (kind, flags, position, requested_size) = match desc.file_size {
+            None => (RequestKind::Size, FileContentsFlags::SIZE, 0, 8),
+            Some(size) if size > self.max_file_size => {
+                tracing::warn!(index, size, max = self.max_file_size, "CLIPRDR incoming file exceeds size limit");
+                return None;
+            }
+            Some(size) => {
+                if let std::collections::hash_map::Entry::Vacant(slot) = self.incoming_files.entry(index) {
+                    if desc.name.contains(['/', '\\']) || matches!(desc.name.as_str(), "" | "." | "..") {
+                        tracing::warn!(index, "CLIPRDR rejected invalid file name");
+                        return None;
+                    }
+                    let directory = tempfile::Builder::new().prefix("file-").tempdir_in(&self.temp_dir)
+                        .and_then(|dir| {
+                            fs::File::create(dir.path().join(&desc.name))?;
+                            Ok(dir)
+                        });
+                    let directory = match directory {
+                        Ok(directory) => directory,
+                        Err(error) => {
+                            tracing::warn!(kind = ?error.kind(), index, "CLIPRDR failed to create incoming file");
+                            return None;
+                        }
+                    };
+                    slot.insert(IncomingFile { directory, received: 0 });
+                    tracing::info!(target: "clipboard_files", index, size, "CLIPRDR created incoming file");
+                }
+                let position = self.incoming_files[&index].received;
+                if position == size {
+                    return None;
+                }
+                let remaining = (size - position).min(u64::from(CHUNK_SIZE));
+                (RequestKind::Data, FileContentsFlags::DATA, position, remaining as u32)
+            }
         };
+        let stream_id = self.next_stream_id;
+        self.next_stream_id = self.next_stream_id.wrapping_add(1);
+        self.stream_to_index.insert(stream_id, (index, kind));
+        tracing::info!(target: "clipboard_files", stream = stream_id, index, ?kind, offset = position,
+            bytes = requested_size, "CLIPRDR prepared file contents request");
+        Some(FileContentsRequest {
+            stream_id, index, flags, position, requested_size, data_id: None,
+        })
+    }
 
-        if kind == RequestKind::Size {
-            return;
-        }
-
-        let data = response.data();
-        if data.is_empty() {
-            tracing::warn!(stream_id, file_index, "Empty data in file contents response");
-            return;
-        }
-
-        self.incoming_data
-            .entry(file_index)
-            .or_default()
-            .extend_from_slice(data);
-
-        if let Some(desc) = self.incoming_descriptors.get(file_index as usize) {
-            let expected = desc.file_size.unwrap_or(0) as usize;
-            let received = self.incoming_data.get(&file_index).map_or(0, |d| d.len());
-            if received >= expected {
-                self.incoming_complete.insert(file_index);
+    pub fn handle_contents_response(
+        &mut self,
+        response: &FileContentsResponse<'_>,
+    ) -> Option<FileContentsRequest> {
+        let stream = response.stream_id();
+        let bytes = response.data().len();
+        // An empty CB_RESPONSE_FAIL from Windows can carry -1 instead of the
+        // request ID. Count it without guessing which parallel file failed.
+        if response == &FileContentsResponse::new_error(stream) {
+            tracing::warn!(stream, "CLIPRDR client rejected file contents request");
+            if stream == u32::MAX && self.has_pending_requests() {
+                self.unidentified_failures += 1;
+                return None;
             }
         }
+        let Some((index, kind)) = self.stream_to_index.remove(&stream) else {
+            tracing::warn!(stream, bytes, "CLIPRDR unmatched file contents response");
+            return None;
+        };
+        let desc = &mut self.incoming_descriptors[index as usize];
+        match kind {
+            RequestKind::Size => {
+                let Ok(size) = response.data_as_size() else {
+                    tracing::warn!(stream, index, bytes, "CLIPRDR invalid file size response");
+                    return None;
+                };
+                tracing::info!(target: "clipboard_files", stream, index, size, "CLIPRDR received file size");
+                desc.file_size = Some(size);
+            }
+            RequestKind::Data => {
+                let file = self.incoming_files.get_mut(&index)?;
+                let data = response.data();
+                if data.is_empty() || data.len() > CHUNK_SIZE as usize
+                    || data.len() as u64 > desc.file_size? - file.received
+                {
+                    self.incoming_files.remove(&index);
+                    tracing::warn!(stream, index, bytes, "CLIPRDR empty or oversized file contents response");
+                    return None;
+                }
+                // Only one outstanding range per file. Close the descriptor between chunks
+                // so a large selection does not require one open handle per copied file.
+                let path = file.directory.path().join(&desc.name);
+                if let Err(error) = fs::OpenOptions::new().append(true).open(path)
+                    .and_then(|mut output| output.write_all(data))
+                {
+                    self.incoming_files.remove(&index);
+                    tracing::warn!(%error, stream, index, bytes, "CLIPRDR failed to write incoming file");
+                    return None;
+                }
+                file.received += data.len() as u64;
+                tracing::info!(target: "clipboard_files", stream, index, bytes, received = file.received,
+                    total = desc.file_size, "CLIPRDR wrote file contents response");
+            }
+        }
+        self.next_request(index)
+    }
+
+    pub(crate) fn has_pending_requests(&self) -> bool {
+        self.stream_to_index.len() > self.unidentified_failures
     }
 
     pub fn all_incoming_complete(&self) -> bool {
-        !self.incoming_descriptors.is_empty()
-            && self.incoming_complete.len() == self.incoming_descriptors.len()
+        !self.incoming_descriptors.is_empty() && !self.has_pending_requests()
     }
 
     pub fn flush_incoming_files(&mut self) -> Vec<PathBuf> {
         let mut paths = Vec::new();
-
-        for (index, desc) in self.incoming_descriptors.iter().enumerate() {
-            let index = index as u32;
-            if let Some(data) = self.incoming_data.remove(&index) {
-                if desc.name.contains("..") || desc.name.starts_with('/') || desc.name.starts_with('\\')
-                {
-                    tracing::warn!(name = desc.name, "Rejected file with suspicious path");
-                    continue;
-                }
-
-                let file_path = self.temp_dir.join(&desc.name);
-                match fs::write(&file_path, &data) {
-                    Ok(()) => {
-                        tracing::debug!(path = %file_path.display(), bytes = data.len(), "Wrote incoming file");
-                        paths.push(file_path);
-                    }
-                    Err(e) => {
-                        tracing::warn!(path = %file_path.display(), error = %e, "Failed to write incoming file");
-                    }
+        for (index, desc) in self.incoming_descriptors.drain(..).enumerate() {
+            if let Some(file) = self.incoming_files.remove(&(index as u32)) {
+                if Some(file.received) == desc.file_size {
+                    paths.push(file.directory.path().join(desc.name));
+                    self.published.push(file.directory);
                 }
             }
         }
-
-        self.incoming_descriptors.clear();
-        self.incoming_complete.clear();
         self.stream_to_index.clear();
+        self.unidentified_failures = 0;
         paths
     }
 
@@ -227,27 +270,14 @@ impl FileTransferManager {
 
     pub fn unlock(&mut self) {
         self.locked = false;
-        self.incoming_data.clear();
-        self.incoming_complete.clear();
-        self.stream_to_index.clear();
     }
 
     pub fn clear(&mut self) {
         self.local_files.clear();
         self.incoming_descriptors.clear();
-        self.incoming_data.clear();
-        self.incoming_complete.clear();
+        self.incoming_files.clear();
         self.stream_to_index.clear();
-    }
-}
-
-impl Drop for FileTransferManager {
-    fn drop(&mut self) {
-        if let Ok(entries) = fs::read_dir(&self.temp_dir) {
-            for entry in entries.flatten() {
-                let _ = fs::remove_file(entry.path());
-            }
-        }
+        self.unidentified_failures = 0;
     }
 }
 
@@ -344,44 +374,69 @@ mod tests {
         let dir = temp_dir("incoming");
         let mut mgr = FileTransferManager::new(dir.clone(), 1024 * 1024);
 
-        let descriptors = vec![
-            FileDescriptor {
-                name: "a.txt".to_string(),
-                file_size: Some(5),
-                attributes: None,
-                last_write_time: None,
-            },
-            FileDescriptor {
-                name: "b.txt".to_string(),
-                file_size: Some(3),
-                attributes: None,
-                last_write_time: None,
-            },
-        ];
-        mgr.set_incoming_descriptors(descriptors);
-
+        let descriptor = |name: &str, file_size| FileDescriptor {
+            name: name.into(), file_size, attributes: None, last_write_time: None,
+        };
+        mgr.set_incoming_descriptors(vec![
+            descriptor("a.txt", Some(5)),
+            descriptor("b.txt", None),
+            descriptor("empty", Some(0)),
+            descriptor("large", Some(1024 * 1024 + 1)),
+            descriptor("rejected", Some(398)),
+        ]);
         let requests = mgr.generate_contents_requests();
-        assert_eq!(requests.len(), 4);
-        assert!(requests[0].flags.contains(FileContentsFlags::SIZE));
-        assert!(requests[1].flags.contains(FileContentsFlags::DATA));
-
-        let data_stream_a = requests[1].stream_id;
-        let data_stream_b = requests[3].stream_id;
-
-        let resp_a = FileContentsResponse::new_data_response(data_stream_a, b"hello".to_vec());
-        mgr.handle_contents_response(&resp_a);
+        assert_eq!(requests.len(), 3);
+        // The failed file is only identifiable after the other two streams respond.
+        mgr.handle_contents_response(&FileContentsResponse::new_error(u32::MAX));
+        let rest = mgr.handle_contents_response(&FileContentsResponse::new_data_response(
+            requests[0].stream_id, b"hel".to_vec(),
+        )).unwrap();
+        assert_eq!((rest.position, rest.requested_size), (3, 2));
+        let partial = mgr.incoming_files[&0].directory.path().join("a.txt");
+        assert_eq!(fs::read(&partial).unwrap(), b"hel");
+        let second = mgr.handle_contents_response(&FileContentsResponse::new_size_response(
+            requests[1].stream_id, 3,
+        )).unwrap();
+        assert_eq!((second.index, second.requested_size), (1, 3));
+        mgr.handle_contents_response(&FileContentsResponse::new_data_response(
+            second.stream_id, b"bye".to_vec(),
+        ));
         assert!(!mgr.all_incoming_complete());
-
-        let resp_b = FileContentsResponse::new_data_response(data_stream_b, b"bye".to_vec());
-        mgr.handle_contents_response(&resp_b);
+        mgr.handle_contents_response(&FileContentsResponse::new_data_response(
+            rest.stream_id, b"lo".to_vec(),
+        ));
         assert!(mgr.all_incoming_complete());
 
         let paths = mgr.flush_incoming_files();
-        assert_eq!(paths.len(), 2);
+        assert_eq!(paths.len(), 3);
         assert_eq!(fs::read_to_string(&paths[0]).unwrap(), "hello");
         assert_eq!(fs::read_to_string(&paths[1]).unwrap(), "bye");
+        assert_eq!(fs::metadata(&paths[2]).unwrap().len(), 0);
+        let unrelated = dir.join("a.txt");
+        fs::write(&unrelated, "existing").unwrap();
+        drop(mgr);
+        assert!(!paths[0].exists());
+        assert_eq!(fs::read_to_string(unrelated).unwrap(), "existing");
 
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn incoming_ranges_are_bounded_and_interrupted_copies_are_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let size = u64::from(CHUNK_SIZE) + 2;
+        let mut mgr = FileTransferManager::new(dir.path().to_owned(), size);
+        mgr.set_incoming_descriptors(vec![FileDescriptor {
+            name: "large.txt".into(), file_size: Some(size), attributes: None, last_write_time: None,
+        }]);
+        let request = mgr.generate_contents_requests().remove(0);
+        assert_eq!(request.requested_size, CHUNK_SIZE);
+        let next = mgr.handle_contents_response(&FileContentsResponse::new_data_response(
+            request.stream_id, vec![1; CHUNK_SIZE as usize],
+        )).unwrap();
+        assert_eq!((next.position, next.requested_size), (u64::from(CHUNK_SIZE), 2));
+        mgr.set_incoming_descriptors(Vec::new());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[test]
@@ -394,7 +449,7 @@ mod tests {
         assert!(mgr.locked);
         mgr.unlock();
         assert!(!mgr.locked);
-        assert!(mgr.incoming_data.is_empty());
+        assert!(mgr.incoming_files.is_empty());
 
         fs::remove_dir_all(&dir).ok();
     }

@@ -563,7 +563,11 @@ fn run_server_thread(args: ServerThreadArgs) -> bool {
                     .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
                     .join("macrdp")
                     .join("clipboard");
-                Some(Box::new(macrdp_clipboard::MacClipboardFactory::new(temp_dir, args.config.clipboard.max_file_size_mb)))
+                Some(Box::new(macrdp_clipboard::MacClipboardFactory::new(
+                    temp_dir,
+                    args.config.clipboard.max_file_size_mb,
+                    args.config.clipboard.file_transfer,
+                )))
             } else {
                 None
             };

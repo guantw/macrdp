@@ -30,13 +30,14 @@ use crate::transfer::FileTransferManager;
 pub struct MacClipboardBackend {
     event_sender: mpsc::UnboundedSender<ServerEvent>,
     last_change_count: Arc<AtomicI64>,
-    remote_formats: Vec<ClipboardFormat>,
+    file_transfer: bool,
     transfer_manager: FileTransferManager,
     temp_dir: PathBuf,
     poll_handle: Option<JoinHandle<()>>,
     stop_signal: Arc<AtomicBool>,
     locked: bool,
     pending_paste_format: Option<u32>,
+    superseded_requests: usize,
 }
 
 impl fmt::Debug for MacClipboardBackend {
@@ -55,23 +56,27 @@ impl MacClipboardBackend {
         Self {
             event_sender,
             last_change_count: Arc::new(AtomicI64::new(0)),
-            remote_formats: Vec::new(),
+            file_transfer: true,
             transfer_manager: FileTransferManager::new(temp_dir.clone(), max_file_size),
             temp_dir,
             poll_handle: None,
             stop_signal: Arc::new(AtomicBool::new(false)),
             locked: false,
             pending_paste_format: None,
+            superseded_requests: 0,
         }
     }
 
     /// Build a format list from the current pasteboard contents.
-    fn build_format_list() -> Vec<ClipboardFormat> {
-        let pb = PasteboardBridge::new();
+    fn build_format_list(pb: &PasteboardBridge, file_transfer: bool) -> Vec<ClipboardFormat> {
         pb.available_types()
             .iter()
             .filter_map(|uti| {
                 let fmt_id = uti_to_rdp_format_id(uti)?;
+                if fmt_id == FORMAT_ID_FILE_LIST {
+                    tracing::info!(target: "clipboard_files", file_transfer, "CLIPRDR Mac file URLs available");
+                    if !file_transfer { return None; }
+                }
                 let mut fmt = ClipboardFormat::new(ClipboardFormatId::new(fmt_id));
                 match fmt_id {
                     FORMAT_ID_HTML => { fmt = fmt.with_name(ClipboardFormatName::HTML); }
@@ -82,6 +87,29 @@ impl MacClipboardBackend {
             })
             .collect()
     }
+
+    fn unlock_client_files(&self) {
+        let _ = self.event_sender.send(ServerEvent::ClipboardFileUnlock);
+    }
+
+    fn publish_received_files(&mut self) {
+        if self.transfer_manager.all_incoming_complete() {
+            self.unlock_client_files();
+            let paths = self.transfer_manager.flush_incoming_files();
+            if !paths.is_empty() {
+                let pb = PasteboardBridge::new();
+                let new_count = pb.write_file_urls(&paths);
+                if new_count >= 0 {
+                    self.last_change_count.store(new_count, Ordering::SeqCst);
+                    tracing::info!(target: "clipboard_files", count = paths.len(), "CLIPRDR published files to Mac pasteboard");
+                } else {
+                    tracing::warn!(count = paths.len(), "CLIPRDR failed to publish files to Mac pasteboard");
+                }
+            } else {
+                tracing::warn!("CLIPRDR no complete files to publish");
+            }
+        }
+    }
 }
 
 impl CliprdrBackend for MacClipboardBackend {
@@ -90,6 +118,9 @@ impl CliprdrBackend for MacClipboardBackend {
     }
 
     fn client_capabilities(&self) -> ClipboardGeneralCapabilityFlags {
+        if !self.file_transfer {
+            return ClipboardGeneralCapabilityFlags::USE_LONG_FORMAT_NAMES;
+        }
         ClipboardGeneralCapabilityFlags::USE_LONG_FORMAT_NAMES
             | ClipboardGeneralCapabilityFlags::STREAM_FILECLIP_ENABLED
             | ClipboardGeneralCapabilityFlags::FILECLIP_NO_FILE_PATHS
@@ -105,6 +136,7 @@ impl CliprdrBackend for MacClipboardBackend {
         let last = self.last_change_count.clone();
         let sender = self.event_sender.clone();
         let stop = self.stop_signal.clone();
+        let file_transfer = self.file_transfer;
 
         self.poll_handle = Some(std::thread::spawn(move || {
             let bridge = PasteboardBridge::new();
@@ -118,20 +150,7 @@ impl CliprdrBackend for MacClipboardBackend {
                 let prev = last.swap(current, Ordering::SeqCst);
                 if current != prev {
                     // Clipboard changed -- build format list and notify server
-                    let formats: Vec<ClipboardFormat> = bridge
-                        .available_types()
-                        .iter()
-                        .filter_map(|uti| {
-                            let fmt_id = uti_to_rdp_format_id(uti)?;
-                            let mut fmt = ClipboardFormat::new(ClipboardFormatId::new(fmt_id));
-                            match fmt_id {
-                                FORMAT_ID_HTML => { fmt = fmt.with_name(ClipboardFormatName::HTML); }
-                                FORMAT_ID_FILE_LIST => { fmt = fmt.with_name(ClipboardFormatName::FILE_LIST); }
-                                _ => {}
-                            }
-                            Some(fmt)
-                        })
-                        .collect();
+                    let formats = Self::build_format_list(&bridge, file_transfer);
                     if !formats.is_empty() {
                         let _ = sender.send(ServerEvent::Clipboard(
                             ClipboardMessage::SendInitiateCopy(formats),
@@ -143,27 +162,58 @@ impl CliprdrBackend for MacClipboardBackend {
         tracing::info!("Clipboard polling started");
     }
 
-    fn on_process_negotiated_capabilities(&mut self, _caps: ClipboardGeneralCapabilityFlags) {}
+    fn on_process_negotiated_capabilities(&mut self, caps: ClipboardGeneralCapabilityFlags) {
+        self.file_transfer &= caps.contains(ClipboardGeneralCapabilityFlags::STREAM_FILECLIP_ENABLED);
+        tracing::info!(target: "clipboard_files", flags = ?caps, file_transfer = self.file_transfer,
+            "CLIPRDR backend capabilities");
+    }
 
     fn on_request_format_list(&mut self) {
-        let formats = Self::build_format_list();
+        let formats = Self::build_format_list(&PasteboardBridge::new(), self.file_transfer);
         let _ = self.event_sender.send(ServerEvent::Clipboard(
             ClipboardMessage::SendInitiateCopy(formats),
         ));
     }
 
     fn on_remote_copy(&mut self, available_formats: &[ClipboardFormat]) {
-        self.remote_formats = available_formats.to_vec();
-
-        // Request the highest-fidelity format available, in order of preference
-        let preferred = [FORMAT_ID_FILE_LIST, FORMAT_ID_HTML, 8, 13];
-        for &fmt_id in &preferred {
-            if available_formats.iter().any(|f| f.id().value() == fmt_id) {
-                self.pending_paste_format = Some(fmt_id);
+        if self.pending_paste_format == Some(FORMAT_ID_FILE_LIST) || self.transfer_manager.has_pending_requests() {
+            self.unlock_client_files();
+        }
+        // Responses carry no format ID. Discard outstanding replies to earlier copies in order.
+        if let Some(previous) = self.pending_paste_format.take() {
+            self.superseded_requests += 1;
+            if previous == FORMAT_ID_FILE_LIST {
+                tracing::warn!("CLIPRDR new copy superseded pending file list");
+            }
+        }
+        self.transfer_manager.set_incoming_descriptors(Vec::new());
+        let has_list = available_formats.iter().any(|f| f.name() == Some(&ClipboardFormatName::FILE_LIST));
+        let has_contents = available_formats.iter().any(|f| f.name().map(ClipboardFormatName::value) == Some("FileContents"));
+        let has_drop = available_formats.iter().any(|f| f.id() == ClipboardFormatId::CF_HDROP);
+        if has_list || has_contents || has_drop {
+            tracing::info!(target: "clipboard_files", has_list, has_contents, has_drop,
+                file_transfer = self.file_transfer, "CLIPRDR client offered file formats");
+        }
+        for id in [FORMAT_ID_FILE_LIST, FORMAT_ID_HTML, 8, 13] {
+            if id == FORMAT_ID_FILE_LIST && !self.file_transfer {
+                continue;
+            }
+            let offered = available_formats.iter().find(|format| match (id, format.name()) {
+                (FORMAT_ID_FILE_LIST, Some(name)) => name == &ClipboardFormatName::FILE_LIST,
+                (FORMAT_ID_HTML, Some(name)) => name == &ClipboardFormatName::HTML,
+                _ => format.id().value() == id,
+            });
+            if let Some(format) = offered {
+                self.pending_paste_format = Some(id);
+                if id == FORMAT_ID_FILE_LIST {
+                    let _ = self.event_sender.send(ServerEvent::ClipboardFileLock);
+                    tracing::info!(target: "clipboard_files", format_id = format.id().value(),
+                        "CLIPRDR requesting client file list");
+                }
                 let _ = self.event_sender.send(ServerEvent::Clipboard(
-                    ClipboardMessage::SendInitiatePaste(ClipboardFormatId::new(fmt_id)),
+                    ClipboardMessage::SendInitiatePaste(format.id()),
                 ));
-                return;
+                break;
             }
         }
     }
@@ -202,14 +252,17 @@ impl CliprdrBackend for MacClipboardBackend {
                     None => FormatDataResponse::new_error(),
                 }
             }
-            id if id == FORMAT_ID_FILE_LIST => {
+            id if id == FORMAT_ID_FILE_LIST && self.file_transfer => {
                 let paths = pb.read_file_urls();
+                let selected = paths.len();
                 self.transfer_manager.set_local_files(paths);
                 let file_list = self.transfer_manager.build_file_list();
+                tracing::info!(target: "clipboard_files", selected, eligible = file_list.files.len(),
+                    "CLIPRDR client requested Mac file list");
                 match FormatDataResponse::new_file_list(&file_list) {
                     Ok(resp) => resp,
                     Err(e) => {
-                        tracing::warn!("Failed to encode file list: {e}");
+                        tracing::warn!("CLIPRDR failed to encode file list: {e}");
                         FormatDataResponse::new_error()
                     }
                 }
@@ -228,12 +281,24 @@ impl CliprdrBackend for MacClipboardBackend {
     }
 
     fn on_format_data_response(&mut self, response: FormatDataResponse<'_>) {
+        if self.superseded_requests > 0 {
+            self.superseded_requests -= 1;
+            if self.pending_paste_format == Some(FORMAT_ID_FILE_LIST) {
+                tracing::warn!(remaining = self.superseded_requests, "CLIPRDR discarded older response while awaiting file list");
+            }
+            return;
+        }
+        let format = self.pending_paste_format.take();
         if response.is_error() {
-            tracing::warn!("Received error format data response from client");
+            if format == Some(FORMAT_ID_FILE_LIST) {
+                self.unlock_client_files();
+                tracing::warn!("CLIPRDR client rejected file list request");
+            } else {
+                tracing::warn!("Received error format data response from client");
+            }
             return;
         }
 
-        let format = self.pending_paste_format.take();
         match format {
             Some(13) => {
                 if let Ok(text) = response.to_unicode_string() {
@@ -260,15 +325,22 @@ impl CliprdrBackend for MacClipboardBackend {
                 }
             }
             Some(id) if id == FORMAT_ID_FILE_LIST => {
-                if let Ok(file_list) = response.to_file_list() {
-                    self.transfer_manager.set_incoming_descriptors(file_list.files);
-                    let requests = self.transfer_manager.generate_contents_requests();
-                    for req in requests {
-                        let _ = self.event_sender.send(
-                            ServerEvent::ClipboardFileContentsRequest(req),
-                        );
-                    }
+                let Ok(file_list) = response.to_file_list() else {
+                    self.unlock_client_files();
+                    tracing::warn!(bytes = response.data().len(), "CLIPRDR invalid client file list");
+                    return;
+                };
+                tracing::info!(target: "clipboard_files", count = file_list.files.len(),
+                    bytes = response.data().len(), "CLIPRDR received client file list");
+                if file_list.files.is_empty() {
+                    self.unlock_client_files();
+                    return;
                 }
+                self.transfer_manager.set_incoming_descriptors(file_list.files);
+                for req in self.transfer_manager.generate_contents_requests() {
+                    let _ = self.event_sender.send(ServerEvent::ClipboardFileContentsRequest(req));
+                }
+                self.publish_received_files();
             }
             _ => {
                 // Fallback: content-based detection for backwards compatibility
@@ -294,23 +366,20 @@ impl CliprdrBackend for MacClipboardBackend {
     }
 
     fn on_file_contents_request(&mut self, request: FileContentsRequest) {
+        tracing::info!(target: "clipboard_files", stream = request.stream_id, index = request.index,
+            flags = ?request.flags, offset = request.position, bytes = request.requested_size,
+            data_id = ?request.data_id, "CLIPRDR client requested Mac file contents");
         let response = self.transfer_manager.handle_contents_request(&request);
         let owned: OwnedFileContentsResponse = response.into_owned();
         let _ = self.event_sender.send(ServerEvent::ClipboardFileContents(owned));
     }
 
     fn on_file_contents_response(&mut self, response: FileContentsResponse<'_>) {
-        self.transfer_manager.handle_contents_response(&response);
-
-        if self.transfer_manager.all_incoming_complete() {
-            let paths = self.transfer_manager.flush_incoming_files();
-            if !paths.is_empty() {
-                let pb = PasteboardBridge::new();
-                let new_count = pb.write_file_urls(&paths);
-                self.last_change_count.store(new_count, Ordering::SeqCst);
-                tracing::info!(count = paths.len(), "Wrote incoming files to pasteboard");
-            }
+        if let Some(request) = self.transfer_manager.handle_contents_response(&response) {
+            let _ = self.event_sender.send(ServerEvent::ClipboardFileContentsRequest(request));
         }
+
+        self.publish_received_files();
     }
 
     fn on_lock(&mut self, _data_id: LockDataId) {
@@ -344,12 +413,15 @@ pub struct MacClipboardFactory {
     event_sender: Option<mpsc::UnboundedSender<ServerEvent>>,
     temp_dir: PathBuf,
     max_file_size: u64,
+    file_transfer: bool,
 }
 
 impl MacClipboardFactory {
-    pub fn new(temp_dir: PathBuf, max_file_size_mb: u32) -> Self {
+    pub fn new(temp_dir: PathBuf, max_file_size_mb: u32, file_transfer: bool) -> Self {
+        tracing::info!(target: "clipboard_files", file_transfer, max_file_size_mb, "CLIPRDR file transfer configured");
         Self {
             event_sender: None,
+            file_transfer,
             temp_dir,
             max_file_size: max_file_size_mb as u64 * 1024 * 1024,
         }
@@ -358,13 +430,15 @@ impl MacClipboardFactory {
 
 impl CliprdrBackendFactory for MacClipboardFactory {
     fn build_cliprdr_backend(&self) -> Box<dyn CliprdrBackend> {
-        Box::new(MacClipboardBackend::new(
+        let mut backend = MacClipboardBackend::new(
             self.event_sender
                 .clone()
                 .expect("event sender not set before building clipboard backend"),
             self.temp_dir.clone(),
             self.max_file_size,
-        ))
+        );
+        backend.file_transfer = self.file_transfer;
+        Box::new(backend)
     }
 }
 

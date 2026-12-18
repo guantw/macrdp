@@ -6,8 +6,7 @@ use anyhow::{anyhow, bail, Context as _, Result};
 use ironrdp_acceptor::{Acceptor, AcceptorResult, BeginResult, DesktopSize};
 use ironrdp_async::Framed;
 use ironrdp_cliprdr::backend::ClipboardMessage;
-use ironrdp_cliprdr::pdu::{ClipboardPdu, FileContentsRequest, OwnedFileContentsResponse};
-use ironrdp_cliprdr::CliprdrServer;
+use ironrdp_cliprdr::pdu::{FileContentsRequest, OwnedFileContentsResponse};
 use ironrdp_core::{decode, encode_vec, impl_as_any};
 use ironrdp_displaycontrol::pdu::DisplayControlMonitorLayout;
 use ironrdp_displaycontrol::server::{DisplayControlHandler, DisplayControlServer};
@@ -19,7 +18,7 @@ pub use ironrdp_pdu::rdp::client_info::Credentials;
 use ironrdp_pdu::rdp::headers::{ServerDeactivateAll, ShareControlPdu};
 use ironrdp_pdu::x224::X224;
 use ironrdp_pdu::{decode_err, mcs, nego, rdp, Action, PduResult};
-use ironrdp_svc::{server_encode_svc_messages, ChannelFlags, StaticChannelId, StaticChannelSet, SvcMessage, SvcProcessor};
+use ironrdp_svc::{server_encode_svc_messages, ChannelFlags, StaticChannelId, StaticChannelSet, SvcProcessor};
 use ironrdp_tokio::{split_tokio_framed, unsplit_tokio_framed, FramedRead, FramedWrite, TokioFramed};
 use rdpsnd::server::{RdpsndServer, RdpsndServerMessage};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
@@ -31,7 +30,7 @@ use tracing::{debug, error, info, trace, warn};
 use {ironrdp_dvc as dvc, ironrdp_rdpsnd as rdpsnd};
 
 use crate::audio_input::AudioInputDvc;
-use crate::clipboard::CliprdrServerFactory;
+use crate::clipboard::{ClipboardChannel, CliprdrServerFactory};
 use crate::display::{DisplayUpdate, RdpServerDisplay, RdpServerDisplayUpdates};
 use crate::encoder::{UpdateEncoder, UpdateEncoderCodecs};
 use crate::gfx::{GfxHandler, GfxState};
@@ -239,7 +238,9 @@ pub enum ServerEvent {
     Quit(String),
     Clipboard(ClipboardMessage),
     ClipboardFileContents(OwnedFileContentsResponse),
+    ClipboardFileLock,
     ClipboardFileContentsRequest(FileContentsRequest),
+    ClipboardFileUnlock,
     Rdpsnd(RdpsndServerMessage),
     SetCredentials(Credentials),
     GetLocalAddr(oneshot::Sender<Option<SocketAddr>>),
@@ -320,9 +321,7 @@ impl RdpServer {
         if let Some(cliprdr_factory) = self.cliprdr_factory.as_deref() {
             let backend = cliprdr_factory.build_cliprdr_backend();
 
-            let cliprdr = CliprdrServer::new(backend);
-
-            acceptor.attach_static_channel(cliprdr);
+            acceptor.attach_static_channel(ClipboardChannel::new(backend));
         }
 
         if let Some(factory) = self.sound_factory.as_deref() {
@@ -810,10 +809,11 @@ impl RdpServer {
                     writer.write_all(&data).await?;
                 }
                 ServerEvent::Clipboard(c) => {
-                    let Some(cliprdr) = self.get_svc_processor::<CliprdrServer>() else {
+                    let Some(channel) = self.get_svc_processor::<ClipboardChannel>() else {
                         warn!("No clipboard channel, dropping event");
                         continue;
                     };
+                    let cliprdr = &channel.inner;
                     let msgs = match c {
                         ClipboardMessage::SendInitiateCopy(formats) => cliprdr.initiate_copy(&formats),
                         ClipboardMessage::SendFormatData(data) => cliprdr.submit_format_data(data),
@@ -825,37 +825,60 @@ impl RdpServer {
                     }
                     .context("failed to send clipboard event")?;
                     let channel_id = self
-                        .get_channel_id_by_type::<CliprdrServer>()
+                        .get_channel_id_by_type::<ClipboardChannel>()
                         .ok_or_else(|| anyhow!("SVC channel not found"))?;
                     let data = server_encode_svc_messages(msgs.into(), channel_id, user_channel_id)?;
                     writer.write_all(&data).await?;
                 }
                 ServerEvent::ClipboardFileContents(response) => {
-                    let Some(cliprdr) = self.get_svc_processor::<CliprdrServer>() else {
-                        warn!("No clipboard channel, dropping file contents response");
+                    let stream = response.stream_id();
+                    let bytes = response.data().len();
+                    let Some(channel) = self.get_svc_processor::<ClipboardChannel>() else {
+                        warn!(stream, "CLIPRDR no channel for file contents response");
                         continue;
                     };
-                    let msgs = cliprdr
+                    let msgs = channel.inner
                         .submit_file_contents(response)
                         .context("failed to submit file contents")?;
                     let channel_id = self
-                        .get_channel_id_by_type::<CliprdrServer>()
+                        .get_channel_id_by_type::<ClipboardChannel>()
                         .ok_or_else(|| anyhow!("SVC channel not found"))?;
                     let data = server_encode_svc_messages(msgs.into(), channel_id, user_channel_id)?;
                     writer.write_all(&data).await?;
+                    info!(target: "clipboard_files", stream, bytes, "CLIPRDR sent file contents response");
+                }
+                ServerEvent::ClipboardFileLock | ServerEvent::ClipboardFileUnlock => {
+                    let Some(channel) = self.get_svc_processor::<ClipboardChannel>() else {
+                        continue;
+                    };
+                    let message = if matches!(event, ServerEvent::ClipboardFileLock) {
+                        channel.lock_files()
+                    } else {
+                        channel.unlock_files()
+                    };
+                    if let Some(message) = message {
+                        let channel_id = self.get_channel_id_by_type::<ClipboardChannel>()
+                            .ok_or_else(|| anyhow!("SVC channel not found"))?;
+                        let data = server_encode_svc_messages(vec![message], channel_id, user_channel_id)?;
+                        writer.write_all(&data).await?;
+                    }
                 }
                 ServerEvent::ClipboardFileContentsRequest(request) => {
                     let channel_id = self
-                        .get_channel_id_by_type::<CliprdrServer>()
+                        .get_channel_id_by_type::<ClipboardChannel>()
                         .ok_or_else(|| anyhow!("SVC channel not found"))?;
-                    let pdu = ClipboardPdu::FileContentsRequest(request);
-                    let svc_msg = encode_cliprdr_pdu(pdu);
+                    let stream = request.stream_id;
+                    let channel = self.get_svc_processor::<ClipboardChannel>()
+                        .ok_or_else(|| anyhow!("SVC channel not found"))?;
+                    let id = channel.active_id;
+                    let svc_msg = channel.request_contents(request);
                     let data = server_encode_svc_messages(
                         vec![svc_msg],
                         channel_id,
                         user_channel_id,
                     )?;
                     writer.write_all(&data).await?;
+                    info!(target: "clipboard_files", stream, ?id, "CLIPRDR sent file contents request");
                 }
             }
         }
@@ -1339,10 +1362,6 @@ async fn deactivate_all(
     let msg = encode_vec(&X224(pdu))?;
     writer.write_all(&msg).await?;
     Ok(())
-}
-
-fn encode_cliprdr_pdu(pdu: ClipboardPdu<'static>) -> SvcMessage {
-    SvcMessage::from(pdu).with_flags(ChannelFlags::SHOW_PROTOCOL)
 }
 
 struct SharedWriter<'w, W: FramedWrite> {
