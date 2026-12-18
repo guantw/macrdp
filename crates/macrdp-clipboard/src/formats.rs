@@ -50,23 +50,62 @@ pub fn png_to_dib(image_data: &[u8]) -> anyhow::Result<Vec<u8>> {
     Ok(dib)
 }
 
-/// Convert Windows CF_DIB format to PNG bytes.
+/// Convert a packed Windows CF_DIB or CF_DIBV5 to PNG.
 pub fn dib_to_png(dib: &[u8]) -> anyhow::Result<Vec<u8>> {
     if dib.len() < BITMAPINFOHEADER_SIZE {
         anyhow::bail!("DIB data too small for BITMAPINFOHEADER");
     }
 
-    let width = i32::from_le_bytes([dib[4], dib[5], dib[6], dib[7]]) as u32;
+    let header_size = u32::from_le_bytes(dib[..4].try_into()?) as usize;
+    let width = i32::from_le_bytes([dib[4], dib[5], dib[6], dib[7]]);
     let height_raw = i32::from_le_bytes([dib[8], dib[9], dib[10], dib[11]]);
     let bottom_up = height_raw > 0;
     let height = height_raw.unsigned_abs();
     let bits_per_pixel = u16::from_le_bytes([dib[14], dib[15]]);
 
+    let compression = u32::from_le_bytes(dib[16..20].try_into()?);
+    tracing::info!(target: "clipboard_images", header_size, width, height, bits_per_pixel,
+        compression, "CLIPRDR received bitmap header");
+    anyhow::ensure!(header_size >= BITMAPINFOHEADER_SIZE && width > 0 && height > 0,
+        "Invalid bitmap header or dimensions");
+    let mut pixel_offset = header_size;
+    let channels = match (compression, bits_per_pixel) {
+        (0, 24 | 32) => None,
+        (3, 16 | 32) => {
+            // BI_BITFIELDS stores three masks after BITMAPINFOHEADER, but V4/V5
+            // store them inside the header, followed by an optional alpha mask.
+            if header_size == BITMAPINFOHEADER_SIZE {
+                pixel_offset += 12;
+            }
+            anyhow::ensure!(pixel_offset >= 52 && dib.len() >= pixel_offset, "Truncated bitmap masks");
+            let mut channels = [(0u32, 0u32); 4];
+            let mut used = 0u32;
+            let count = if header_size >= 56 { 4 } else { 3 };
+            for (i, bytes) in dib[40..40 + count * 4].chunks_exact(4).enumerate() {
+                let mask = u32::from_le_bytes(bytes.try_into()?);
+                if i == 3 && mask == 0 {
+                    continue;
+                }
+                anyhow::ensure!(mask != 0 && mask & used == 0 && mask.leading_zeros() >= 32 - u32::from(bits_per_pixel),
+                    "Invalid or overlapping bitmap masks");
+                let shift = mask.trailing_zeros();
+                let max = mask >> shift;
+                anyhow::ensure!(max & max.wrapping_add(1) == 0, "Non-contiguous bitmap mask");
+                channels[i] = (shift, max);
+                used |= mask;
+            }
+            Some(channels)
+        }
+        _ => anyhow::bail!("Unsupported DIB encoding"),
+    };
+    let width = width as u32;
     let bytes_per_pixel = (bits_per_pixel / 8) as usize;
     let row_stride = ((width as usize * bytes_per_pixel + 3) / 4) * 4;
 
-    let pixel_offset = BITMAPINFOHEADER_SIZE;
-    let pixel_data = &dib[pixel_offset..];
+    let color_count = u32::from_le_bytes(dib[32..36].try_into()?) as usize;
+    let pixel_data = dib.get(pixel_offset + color_count * 4..)
+        .ok_or_else(|| anyhow::anyhow!("Truncated DIB header or palette"))?;
+    anyhow::ensure!(height as usize <= pixel_data.len() / row_stride, "Truncated DIB pixels");
 
     let mut img = RgbaImage::new(width, height);
 
@@ -76,17 +115,22 @@ pub fn dib_to_png(dib: &[u8]) -> anyhow::Result<Vec<u8>> {
 
         for x in 0..width {
             let px_start = row_start + x as usize * bytes_per_pixel;
-            if px_start + bytes_per_pixel > pixel_data.len() {
-                continue;
-            }
-            let (r, g, b, a) = match bits_per_pixel {
-                32 => (pixel_data[px_start + 2], pixel_data[px_start + 1],
-                       pixel_data[px_start], pixel_data[px_start + 3]),
-                24 => (pixel_data[px_start + 2], pixel_data[px_start + 1],
-                       pixel_data[px_start], 255),
-                _ => (0, 0, 0, 255),
+            let px = &pixel_data[px_start..px_start + bytes_per_pixel];
+            let rgba = if let Some(channels) = channels {
+                let word = if bits_per_pixel == 16 {
+                    u32::from(u16::from_le_bytes([px[0], px[1]]))
+                } else {
+                    u32::from_le_bytes([px[0], px[1], px[2], px[3]])
+                };
+                channels.map(|(shift, max)| {
+                    if max == 0 { return 255; }
+                    let value = u64::from((word >> shift) & max);
+                    ((value * 255 + u64::from(max / 2)) / u64::from(max)) as u8
+                })
+            } else {
+                [px[2], px[1], px[0], px.get(3).copied().unwrap_or(255)]
             };
-            img.put_pixel(x, y, image::Rgba([r, g, b, a]));
+            img.put_pixel(x, y, image::Rgba(rgba));
         }
     }
 
@@ -209,6 +253,7 @@ mod tests {
         assert_eq!(width, 2);
         assert!(height > 0); // Positive = bottom-up
 
+        assert!(dib_to_png(&dib[..dib.len() - 1]).is_err());
         let png_back = dib_to_png(&dib).unwrap();
         assert!(!png_back.is_empty());
 
@@ -216,6 +261,33 @@ mod tests {
         let img_back = image::load_from_memory(&png_back).unwrap().to_rgba8();
         assert_eq!(img_back.get_pixel(0, 0), &image::Rgba([255, 0, 0, 255]));
         assert_eq!(img_back.get_pixel(1, 1), &image::Rgba([255, 255, 255, 255]));
+    }
+
+    #[test]
+    fn dib_bitfields_use_embedded_or_trailing_masks() {
+        // One top-down pixel. V5 has an alpha mask inside the header; a 40-byte
+        // header uses three masks after the header and no alpha.
+        for (size, alpha) in [(124u8, 127), (40, 255)] {
+            let mut dib = vec![0; 40];
+            dib[0] = size;
+            dib[4] = 1;
+            dib[8..12].copy_from_slice(&(-1i32).to_le_bytes());
+            dib[12] = 1;
+            dib[14] = 32;
+            dib[16] = 3;
+            for mask in [0xffu32, 0xff00, 0xff0000] {
+                dib.extend(mask.to_le_bytes());
+            }
+            if size == 124 {
+                dib.extend(0xff000000u32.to_le_bytes());
+                dib.resize(124, 0);
+            }
+            dib.extend([17, 23, 42, 127]);
+            let png = dib_to_png(&dib).unwrap();
+            assert_eq!(image::load_from_memory(&png).unwrap().to_rgba8().as_raw(), &[17, 23, 42, alpha]);
+            dib.pop();
+            assert!(dib_to_png(&dib).is_err());
+        }
     }
 
     #[test]

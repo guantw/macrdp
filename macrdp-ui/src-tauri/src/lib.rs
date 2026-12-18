@@ -19,7 +19,7 @@ pub fn run() {
     let log_level = ui_config.log_level.clone();
     let mut filter = format!("macrdp_ui={log_level},macrdp_core={log_level},{log_level}");
     if log_level == "warn" {
-        filter.push_str(",clipboard_files=info");
+        filter.push_str(",clipboard_files=info,clipboard_images=info");
     }
 
     // Initialize log file + tracing with log bridge layer

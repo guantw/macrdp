@@ -4,6 +4,8 @@ pub mod file;
 pub mod html;
 pub mod transfer;
 
+use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -21,6 +23,16 @@ use crate::formats::{uti_to_rdp_format_id, png_to_dib, dib_to_png, FORMAT_ID_HTM
 use crate::pasteboard::PasteboardBridge;
 use crate::transfer::FileTransferManager;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PasteFormat {
+    FileList,
+    Html,
+    Png,
+    DibV5,
+    Dib,
+    Text,
+}
+
 /// macOS clipboard backend implementing the CLIPRDR protocol.
 ///
 /// Bridges between NSPasteboard and RDP CLIPRDR channel with:
@@ -36,7 +48,9 @@ pub struct MacClipboardBackend {
     poll_handle: Option<JoinHandle<()>>,
     stop_signal: Arc<AtomicBool>,
     locked: bool,
-    pending_paste_format: Option<u32>,
+    // Only the front has been requested. Other entries are alternate encodings
+    // of that same image. Registered IDs are assigned by the remote client.
+    paste_formats: VecDeque<(PasteFormat, ClipboardFormatId)>,
     superseded_requests: usize,
 }
 
@@ -62,7 +76,7 @@ impl MacClipboardBackend {
             poll_handle: None,
             stop_signal: Arc::new(AtomicBool::new(false)),
             locked: false,
-            pending_paste_format: None,
+            paste_formats: VecDeque::new(),
             superseded_requests: 0,
         }
     }
@@ -73,6 +87,9 @@ impl MacClipboardBackend {
             .iter()
             .filter_map(|uti| {
                 let fmt_id = uti_to_rdp_format_id(uti)?;
+                if fmt_id == ClipboardFormatId::CF_DIB.value() {
+                    tracing::info!(target: "clipboard_images", "CLIPRDR Mac image available as DIB");
+                }
                 if fmt_id == FORMAT_ID_FILE_LIST {
                     tracing::info!(target: "clipboard_files", file_transfer, "CLIPRDR Mac file URLs available");
                     if !file_transfer { return None; }
@@ -86,6 +103,58 @@ impl MacClipboardBackend {
                 Some(fmt)
             })
             .collect()
+    }
+
+    fn request_next_format(&self) {
+        let Some(&(format, id)) = self.paste_formats.front() else { return };
+        let format_id = id.value();
+        match format {
+            PasteFormat::FileList => {
+                let _ = self.event_sender.send(ServerEvent::ClipboardFileLock);
+                tracing::info!(target: "clipboard_files", format_id, "CLIPRDR requesting client file list");
+            }
+            PasteFormat::Png | PasteFormat::DibV5 | PasteFormat::Dib => {
+                tracing::info!(target: "clipboard_images", ?format, format_id, "CLIPRDR requesting client image");
+            }
+            _ => {}
+        }
+        if self.event_sender.send(ServerEvent::Clipboard(ClipboardMessage::SendInitiatePaste(id))).is_err() {
+            tracing::warn!(?format, format_id, "CLIPRDR could not queue format request");
+        }
+    }
+
+    fn receive_image(&mut self, format: PasteFormat, data: &[u8]) {
+        let bytes = data.len();
+        let png = if format == PasteFormat::Png {
+            // Validate before clearing the pasteboard, then keep the original PNG.
+            image::load_from_memory_with_format(data, image::ImageFormat::Png)
+                .map(|image| {
+                    tracing::info!(target: "clipboard_images", width = image.width(), height = image.height(),
+                        bytes, "CLIPRDR received PNG");
+                    Cow::Borrowed(data)
+                })
+                .map_err(|_| anyhow::anyhow!("Invalid or truncated PNG"))
+        } else {
+            dib_to_png(data).map(Cow::Owned)
+        };
+        match png {
+            Ok(png) => {
+                self.paste_formats.clear();
+                let count = PasteboardBridge::new().write_image(&png);
+                if count >= 0 {
+                    self.last_change_count.store(count, Ordering::SeqCst);
+                    tracing::info!(target: "clipboard_images", ?format, bytes, png_bytes = png.len(),
+                        change_count = count, "CLIPRDR published image to Mac pasteboard");
+                } else {
+                    tracing::warn!(?format, bytes, "CLIPRDR failed to publish image to Mac pasteboard");
+                }
+            }
+            Err(error) => {
+                tracing::warn!(?format, bytes, %error, alternatives = self.paste_formats.len(),
+                    "CLIPRDR failed to decode client image");
+                self.request_next_format();
+            }
+        }
     }
 
     fn unlock_client_files(&self) {
@@ -176,14 +245,18 @@ impl CliprdrBackend for MacClipboardBackend {
     }
 
     fn on_remote_copy(&mut self, available_formats: &[ClipboardFormat]) {
-        if self.pending_paste_format == Some(FORMAT_ID_FILE_LIST) || self.transfer_manager.has_pending_requests() {
+        let previous = self.paste_formats.pop_front();
+        self.paste_formats.clear();
+        if matches!(previous, Some((PasteFormat::FileList, _))) || self.transfer_manager.has_pending_requests() {
             self.unlock_client_files();
         }
         // Responses carry no format ID. Discard outstanding replies to earlier copies in order.
-        if let Some(previous) = self.pending_paste_format.take() {
+        if let Some((format, _)) = previous {
             self.superseded_requests += 1;
-            if previous == FORMAT_ID_FILE_LIST {
+            if format == PasteFormat::FileList {
                 tracing::warn!("CLIPRDR new copy superseded pending file list");
+            } else if matches!(format, PasteFormat::Png | PasteFormat::DibV5 | PasteFormat::Dib) {
+                tracing::info!(target: "clipboard_images", ?format, "CLIPRDR new copy superseded pending image");
             }
         }
         self.transfer_manager.set_incoming_descriptors(Vec::new());
@@ -194,28 +267,39 @@ impl CliprdrBackend for MacClipboardBackend {
             tracing::info!(target: "clipboard_files", has_list, has_contents, has_drop,
                 file_transfer = self.file_transfer, "CLIPRDR client offered file formats");
         }
-        for id in [FORMAT_ID_FILE_LIST, FORMAT_ID_HTML, 8, 13] {
-            if id == FORMAT_ID_FILE_LIST && !self.file_transfer {
-                continue;
+        let named = |name: ClipboardFormatName, fallback| {
+            available_formats.iter().find(|f| match f.name() {
+                Some(n) => n == &name,
+                None => f.id().value() == fallback,
+            }).map(ClipboardFormat::id)
+        };
+        let has = |id| available_formats.iter().any(|f| f.id() == id);
+        let png = available_formats.iter().find(|f| f.name().is_some_and(|name| {
+            name.value().eq_ignore_ascii_case("PNG") || name.value().eq_ignore_ascii_case("image/png")
+        })).map(ClipboardFormat::id);
+        let dib_v5 = has(ClipboardFormatId::CF_DIBV5);
+        let dib = has(ClipboardFormatId::CF_DIB);
+        if let Some(id) = named(ClipboardFormatName::FILE_LIST, FORMAT_ID_FILE_LIST).filter(|_| self.file_transfer) {
+            self.paste_formats.push_back((PasteFormat::FileList, id));
+        } else if let Some(id) = named(ClipboardFormatName::HTML, FORMAT_ID_HTML) {
+            self.paste_formats.push_back((PasteFormat::Html, id));
+        } else if png.is_some() || dib_v5 || dib {
+            if let Some(id) = png {
+                self.paste_formats.push_back((PasteFormat::Png, id));
             }
-            let offered = available_formats.iter().find(|format| match (id, format.name()) {
-                (FORMAT_ID_FILE_LIST, Some(name)) => name == &ClipboardFormatName::FILE_LIST,
-                (FORMAT_ID_HTML, Some(name)) => name == &ClipboardFormatName::HTML,
-                _ => format.id().value() == id,
-            });
-            if let Some(format) = offered {
-                self.pending_paste_format = Some(id);
-                if id == FORMAT_ID_FILE_LIST {
-                    let _ = self.event_sender.send(ServerEvent::ClipboardFileLock);
-                    tracing::info!(target: "clipboard_files", format_id = format.id().value(),
-                        "CLIPRDR requesting client file list");
-                }
-                let _ = self.event_sender.send(ServerEvent::Clipboard(
-                    ClipboardMessage::SendInitiatePaste(format.id()),
-                ));
-                break;
+            if dib_v5 {
+                self.paste_formats.push_back((PasteFormat::DibV5, ClipboardFormatId::CF_DIBV5));
             }
+            if dib {
+                self.paste_formats.push_back((PasteFormat::Dib, ClipboardFormatId::CF_DIB));
+            }
+        } else if has(ClipboardFormatId::CF_UNICODETEXT) {
+            self.paste_formats.push_back((PasteFormat::Text, ClipboardFormatId::CF_UNICODETEXT));
         }
+        tracing::info!(target: "clipboard_images", png_id = ?png.map(|id| id.value()), dib_v5, dib,
+            bitmap = has(ClipboardFormatId::CF_BITMAP), selected = ?self.paste_formats.front().map(|p| p.0),
+            "CLIPRDR client image formats");
+        self.request_next_format();
     }
 
     fn on_format_data_request(&mut self, request: FormatDataRequest) {
@@ -232,15 +316,23 @@ impl CliprdrBackend for MacClipboardBackend {
             }
             8 => {
                 // CF_DIB — convert macOS image to Windows DIB
+                tracing::info!(target: "clipboard_images", "CLIPRDR client requested Mac image");
                 match pb.read_image() {
                     Some(png_data) => match png_to_dib(&png_data) {
-                        Ok(dib) => FormatDataResponse::new_data(dib),
+                        Ok(dib) => {
+                            tracing::info!(target: "clipboard_images", png_bytes = png_data.len(), bytes = dib.len(),
+                                "CLIPRDR prepared Mac image as DIB");
+                            FormatDataResponse::new_data(dib)
+                        }
                         Err(e) => {
-                            tracing::warn!("Failed to convert image to DIB: {e}");
+                            tracing::warn!("CLIPRDR failed to convert Mac image to DIB: {e}");
                             FormatDataResponse::new_error()
                         }
                     },
-                    None => FormatDataResponse::new_error(),
+                    None => {
+                        tracing::warn!("CLIPRDR Mac pasteboard image unavailable");
+                        FormatDataResponse::new_error()
+                    }
                 }
             }
             id if id == FORMAT_ID_HTML => {
@@ -283,16 +375,22 @@ impl CliprdrBackend for MacClipboardBackend {
     fn on_format_data_response(&mut self, response: FormatDataResponse<'_>) {
         if self.superseded_requests > 0 {
             self.superseded_requests -= 1;
-            if self.pending_paste_format == Some(FORMAT_ID_FILE_LIST) {
+            if matches!(self.paste_formats.front(), Some((PasteFormat::FileList, _))) {
                 tracing::warn!(remaining = self.superseded_requests, "CLIPRDR discarded older response while awaiting file list");
+            } else {
+                tracing::info!(target: "clipboard_images", remaining = self.superseded_requests,
+                    "CLIPRDR discarded superseded format response");
             }
             return;
         }
-        let format = self.pending_paste_format.take();
+        let format = self.paste_formats.pop_front().map(|p| p.0);
         if response.is_error() {
-            if format == Some(FORMAT_ID_FILE_LIST) {
+            if format == Some(PasteFormat::FileList) {
                 self.unlock_client_files();
                 tracing::warn!("CLIPRDR client rejected file list request");
+            } else if matches!(format, Some(PasteFormat::Png | PasteFormat::DibV5 | PasteFormat::Dib)) {
+                tracing::warn!(?format, alternatives = self.paste_formats.len(), "CLIPRDR client rejected image request");
+                self.request_next_format();
             } else {
                 tracing::warn!("Received error format data response from client");
             }
@@ -300,31 +398,24 @@ impl CliprdrBackend for MacClipboardBackend {
         }
 
         match format {
-            Some(13) => {
+            Some(PasteFormat::Text) => {
                 if let Ok(text) = response.to_unicode_string() {
                     let pb = PasteboardBridge::new();
                     let new_count = pb.write_string(&text);
                     self.last_change_count.store(new_count, Ordering::SeqCst);
                 }
             }
-            Some(8) => {
-                let data = response.data();
-                if data.len() >= formats::BITMAPINFOHEADER_SIZE {
-                    if let Ok(png_data) = dib_to_png(data) {
-                        let pb = PasteboardBridge::new();
-                        let new_count = pb.write_image(&png_data);
-                        self.last_change_count.store(new_count, Ordering::SeqCst);
-                    }
-                }
+            Some(image @ (PasteFormat::Png | PasteFormat::DibV5 | PasteFormat::Dib)) => {
+                self.receive_image(image, response.data());
             }
-            Some(id) if id == FORMAT_ID_HTML => {
+            Some(PasteFormat::Html) => {
                 if let Some(html_content) = crate::html::unwrap_html_format(response.data()) {
                     let pb = PasteboardBridge::new();
                     let new_count = pb.write_html(&html_content);
                     self.last_change_count.store(new_count, Ordering::SeqCst);
                 }
             }
-            Some(id) if id == FORMAT_ID_FILE_LIST => {
+            Some(PasteFormat::FileList) => {
                 let Ok(file_list) = response.to_file_list() else {
                     self.unlock_client_files();
                     tracing::warn!(bytes = response.data().len(), "CLIPRDR invalid client file list");
@@ -342,7 +433,7 @@ impl CliprdrBackend for MacClipboardBackend {
                 }
                 self.publish_received_files();
             }
-            _ => {
+            None => {
                 // Fallback: content-based detection for backwards compatibility
                 if let Ok(text) = response.to_unicode_string() {
                     let pb = PasteboardBridge::new();
@@ -351,15 +442,8 @@ impl CliprdrBackend for MacClipboardBackend {
                     return;
                 }
                 let data = response.data();
-                if data.len() >= formats::BITMAPINFOHEADER_SIZE {
-                    let header_size = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                    if header_size == 40 {
-                        if let Ok(png_data) = dib_to_png(data) {
-                            let pb = PasteboardBridge::new();
-                            let new_count = pb.write_image(&png_data);
-                            self.last_change_count.store(new_count, Ordering::SeqCst);
-                        }
-                    }
+                if data.starts_with(&40u32.to_le_bytes()) {
+                    self.receive_image(PasteFormat::Dib, data);
                 }
             }
         }
