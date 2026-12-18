@@ -4,6 +4,7 @@
 #include <poll.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -102,6 +103,7 @@ int macrdp_microphone_run(UInt32 rate, UInt16 channels) {
     fprintf(stderr, "Remote input ready (%u Hz, %u channels)\n", rate, channels);
     struct pollfd input = { .fd = STDIN_FILENO, .events = POLLIN };
     uint64_t queuedUntil = 0;
+    uint64_t backlogSince = 0;
     bool closing = false;
     for (;;) {
         size_t frames = used / frameBytes;
@@ -114,14 +116,43 @@ int macrdp_microphone_run(UInt32 rate, UInt16 channels) {
             // After slow device publication, feed buffered speech at its sample
             // rate so a burst cannot overwrite audio the HAL has yet to read.
             uint64_t now = monotonicNs();
-            const uint64_t lead = 40000000; // two negotiated 20 ms packets
+            const uint64_t lead = 40000000; // 40 ms, independent of the negotiated packet size
             if (!closing && queuedUntil > now + lead) {
                 int waitMs = (int)((queuedUntil - now - lead + 999999) / 1000000);
                 closing = channelClosed(waitMs);
                 now = monotonicNs();
             }
-            queuedUntil = (queuedUntil > now ? queuedUntil : now) + frames * 1000000000ULL / rate;
-            status = command(plugin, MicSamples, (UInt32)(frames * sizeof(float)), mono);
+            // At equal input and output rates, a delayed burst would otherwise
+            // stay queued indefinitely. Ignore short bursts and allow 40 ms
+            // of socket jitter beyond the block we are about to deliver.
+            size_t outputFrames = frames;
+            int pending = 0;
+            const size_t reserve = rate / 25;
+            if (!closing && queuedUntil > now && ioctl(STDIN_FILENO, FIONREAD, &pending) == 0
+                && pending > 0 && (size_t)pending / frameBytes > reserve) {
+                if (!backlogSince) backlogSince = now;
+                if (now - backlogSince >= 250000000ULL) {
+                    // Aim to recover the excess over five seconds, capped at
+                    // 51 input frames per 50 output frames (2% faster).
+                    size_t excess = (size_t)pending / frameBytes - reserve;
+                    size_t reduction = frames * excess / (5 * rate);
+                    outputFrames -= reduction < frames / 51 ? reduction : frames / 51;
+                }
+            } else {
+                backlogSince = 0;
+            }
+            if (outputFrames < frames) {
+                // Interpolate forward in place. The source stays ahead of
+                // the write position, so the entire input block is consumed.
+                for (size_t i = 0; i < outputFrames; i++) {
+                    size_t pos = i * frames;
+                    size_t left = pos / outputFrames;
+                    float fraction = (float)(pos % outputFrames) / outputFrames;
+                    mono[i] = mono[left] + (mono[left + 1] - mono[left]) * fraction;
+                }
+            }
+            queuedUntil = (queuedUntil > now ? queuedUntil : now) + outputFrames * 1000000000ULL / rate;
+            status = command(plugin, MicSamples, (UInt32)(outputFrames * sizeof(float)), mono);
             used -= frames * frameBytes;
             if (used) memmove(pcm, (uint8_t *)pcm + frames * frameBytes, used);
         }
