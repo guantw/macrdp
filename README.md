@@ -1,158 +1,190 @@
-# macrdp
+# MacRDP
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
 [![Rust](https://img.shields.io/badge/Rust-stable-orange.svg)](https://www.rust-lang.org/)
 [![macOS](https://img.shields.io/badge/macOS-14%2B-black.svg)](https://www.apple.com/macos/)
-[![Apple Silicon](https://img.shields.io/badge/Apple%20Silicon-Supported-green.svg)](#)
+![Apple Silicon](https://img.shields.io/badge/Apple%20Silicon-Supported-green.svg)
 
-**[English](README_EN.md)** | 中文
+中文 · [English](README_EN.md) · [下载与安装](#下载与安装) · [快速开始](#快速开始) · [使用指南](#使用指南) · [常见问题](#常见问题)
 
-**macOS 远程桌面服务端**
+**用 Windows 自带的远程桌面控制 Mac。** MacRDP 是一款原生 macOS RDP 服务端，支持通过 RDP 客户端操作 Mac 当前的桌面。关闭主窗口后，服务继续运行，仍可从菜单栏管理连接。
 
-原生 macOS RDP 服务端。从 Windows、Linux、iOS 或 Android 远程连接你的 Mac — 支持任何标准 RDP 客户端，如 Windows 远程桌面 (mstsc)、Microsoft Remote Desktop、FreeRDP。
+<p align="center">
+  <img src="docs/images/dashboard.png" width="65%" alt="控制台显示服务状态、码率和编码耗时曲线、帧率及活跃连接">
+  <img src="docs/images/menu-bar.png" width="33%" alt="菜单栏弹窗显示连接指标、远程画面、隐私屏和服务控制">
+</p>
 
-> **为什么选 macrdp？** macOS 没有内置 RDP 服务端，自带的 VNC 又慢又模糊。macrdp 让你的 Mac 拥有一流的远程桌面体验 — 快速、清晰、开箱即用兼容所有 RDP 客户端。
-
----
+*控制台与菜单栏弹窗。图中的连接信息和性能数据为示例。*
 
 ## 功能特性
 
-- **标准 RDP 协议** — 兼容任何 RDP 客户端，客户端无需安装特殊软件
-- **硬件加速编码** — 通过 Apple VideoToolbox GPU 加速 H.264，Apple Silicon 上低延迟
-- **高保真色彩** — AVC444 模式像素级色彩还原（RDP 10）
-- **完整键鼠支持** — 104 键映射、数字键盘、修饰键、滚轮，完整输入注入
-- **HiDPI / Retina 支持** — 2x/3x 倍率采集，远程 4K 高清显示
-- **多屏远控** — 会话内选择一块屏幕，或按本机排列显示全部屏幕
-- **灵活配置** — 分辨率、帧率、码率、编码器、质量预设，简单 TOML 配置
-- **安全连接** — NLA/CredSSP 认证 + 自动生成 TLS 证书
-- **锁屏采集** — 锁屏时自动切换 CoreGraphics 回退
+- **画面**　支持 VideoToolbox 硬件编码、H.264、AVC420 和 AVC444，可调整分辨率、帧率和码率。实际可用模式取决于客户端协商结果。
+- **多显示器与隐私屏**　远程切换显示器、查看全部屏幕，或在远控期间遮黑 Mac 本机屏幕。
+- **键鼠与剪贴板**　支持单键和组合键映射，双向复制文本、截图和文件。
+- **音频**　在客户端听到 Mac 的声音，也可以把客户端麦克风转发给 Mac 上的语音输入或会议应用。
+- **服务管理**　支持登录自启、静默启动、远程重启服务和断开后自动锁屏。可在菜单栏查看帧率与延迟，在控制台查看连接和流量。
+- **连接与认证**　支持 NLA/CredSSP 认证，首次使用时可自动生成 TLS 证书。
 
----
+## 下载与安装
 
-## 环境要求
+DMG 适用于 **Apple Silicon Mac（M 系列），macOS 14 Sonoma 或更高版本**。安装 DMG 无需开发工具。
 
-- **macOS 14+**（Sonoma 或更高版本，ScreenCaptureKit 所需）
-- **Rust stable**（已验证 Rust 1.99.1；依赖的最低版本要求可能高于 workspace 声明的 1.75）
-- **Apple Command Line Tools 或完整 Xcode**，提供 Clang、macOS SDK 和 **Swift 5.9+**。完整 Xcode 不是必需；已使用 Command Line Tools 27、Swift 6.4 完成 CLI、GUI 和 DMG 构建。
-  可用以下只读命令检查当前工具链：
-  ```bash
-  xcode-select -p
-  swift --version
-  xcrun --sdk macosx --show-sdk-path
-  ```
-  屏幕采集依赖通过 Swift Package Manager 编译，因此需要可用的 `swift build`，而不是仅存在 `xcodebuild` 命令。不要将 `DYLD_LIBRARY_PATH` 指向旧版 Swift 回溯部署库，以免干扰 Rust 和 Swift 子进程。
-- **Node.js 和 npm**（GUI 构建需要；已验证 Node.js 22、npm 10）
-- 运行时需要屏幕录制权限（系统设置 > 隐私与安全性）和辅助功能权限（键盘鼠标注入）
+1. 在 [GitHub Releases](https://github.com/guantw/macrdp/releases) 选择正式版本，下载 `macrdp-<版本号>-arm64.dmg` 和 `SHA256SUMS`。在两个文件所在目录运行 `shasum -a 256 -c SHA256SUMS`，确认结果为 `OK`。若尚无安装包，可[从源码构建](#从源码构建)。
+2. 打开 DMG，将 `macrdp.app` 拖到“应用程序”，再从“应用程序”打开。
+3. 应用使用临时签名（ad hoc），未经 Apple 公证。如果 macOS 提示无法验证开发者，请先确认来源和校验结果。确认可信后，可按 [Apple 的说明](https://support.apple.com/zh-cn/102445)在“系统设置 → 隐私与安全性”中选择“仍要打开”。
+4. 进入 MacRDP 的“权限”页，按提示授予**屏幕录制**和**辅助功能**权限，分别用于传送画面和控制键鼠。如系统提示退出并重新打开，请按提示操作。
 
----
+> **升级前请确保能在 Mac 本机操作。** 更换应用后可能需要重新授权，届时远程画面或键鼠可能失效。处理方法见[常见问题](#常见问题)。
 
 ## 快速开始
 
-```bash
-# 编译
-cargo build --release
+1. **在 Mac 上设置凭据。** 打开“设置 → 安全”，确认用户名（默认 `macrdp`），设置专用于远程连接的强密码。这里使用 MacRDP 的账号，与 macOS 登录账号相互独立。
+2. **启动服务。** 在“控制台”点击“启动”，确认显示“运行中”和监听端口（默认 `3389`）。在 Mac 的网络设置中查看当前 IP 地址。
+3. **从 Windows 连接。** 按 `Win + R`，输入 `mstsc` 并回车。在“计算机”中填写 Mac 的地址，例如 `192.168.1.20:3389`。点击“连接”，输入第一步设置的用户名和密码。
 
-# 运行
-cargo run --release --bin macrdp-server
+建议先在同一局域网内连接。使用其他 RDP 客户端时，填写相同的地址和凭据。
 
-# 从任意 RDP 客户端连接 → Mac-IP:3389
+## 使用指南
+
+### Windows 远程桌面配置
+
+在“远程桌面连接 → 显示选项 → 本地资源”中设置键盘、远程音频和剪贴板。也可以用文本编辑器修改已保存的 `.rdp` 文件，按需添加或替换以下同名配置，保存后重新连接。
+
+```ini
+audiomode:i:0
+audiocapturemode:i:1
+redirectclipboard:i:1
+keyboardhook:i:1
 ```
 
----
+| 配置项 | 上述取值的效果 |
+| --- | --- |
+| `audiomode` | 在 Windows 上播放 Mac 的声音。 |
+| `audiocapturemode` | 将 Windows 的录音输入转发到 Mac。 |
+| `redirectclipboard` | 允许两端共享剪贴板。 |
+| `keyboardhook` | 远程窗口获得焦点时，将 Windows 组合键交给远端处理，包括 `Alt + Tab`。若只想在全屏时转发，改为 `keyboardhook:i:2`。 |
 
-## 配置
-
-复制 `config.example.toml` 为 `config.toml` 并按需修改：
-
-```toml
-# 网络
-port = 13389
-
-# 认证
-username = "admin"
-password = "123456"
-
-# 显示
-width = 0          # 0 = 自动检测
-height = 0
-frame_rate = 60
-hidpi_scale = 2    # Retina 上 2 倍缩放获得 4K
-
-# 编码
-quality = "high_quality"    # low_latency / balanced / high_quality
-encoder = "hardware"        # hardware (GPU) / software (CPU)
-chroma_mode = "avc420"      # avc420 (兼容) / avc444 (最佳画质)
-bitrate_mbps = 50           # 目标码率 (Mbps)
-
-# 日志
-log_level = "info"          # trace / debug / info / warn / error
-```
-
-配置搜索顺序:
-1. `./config.toml`
-2. `~/.config/macrdp/config.toml`
-3. `~/Library/Application Support/macrdp/config.toml`
-
-默认生成的 TLS 证书保存在所选配置目录的 `tls/` 下；没有找到配置文件时，使用用户配置目录（macOS 为 `~/Library/Application Support/macrdp`），不向应用启动时的工作目录写入证书。
-
-GUI 设置独立保存在 `~/.macrdp/config-ui.toml`。
-
-### 远程显示器
-
-设置页的“显示”和菜单栏弹窗提供“远程画面”选择。可跟随主屏、选择某一块屏幕，或显示全部屏幕。保存后应用于当前连接，并作为下次启动的默认值。连接内还可使用原始远程按键 `Ctrl + Alt + Shift + 1…9` 选择按列表排序的屏幕，`Ctrl + Alt + Shift + 0` 显示全部；快捷键只改变当前运行状态，不覆盖保存的默认值，录制按键映射时不触发切屏。
-
-全部屏幕合成为一张 RDP 画布，保留左右、上下位置及屏幕间空隙。此方式使用普通 RDP 画面传输，不要求客户端提供多显示器扩展；不会在客户端自动创建两个独立窗口。切屏时保留当前连接的画布尺寸，画面等比缩放并留黑边。新的 Auto 连接按选定屏幕计算尺寸，再沿用客户端分辨率协商。双屏需要额外的画面合成和带宽。
-
-选择按显示器 UUID 保存；显示器断开时回退主屏，重新接入后恢复。采集和鼠标使用同一屏幕布局，支持位于主屏左侧或上方的负坐标。切屏不改变 macOS 的扩展、镜像、分辨率或窗口位置。
-
-单屏 RDP 会话连接成功后，本机的扩展屏幕会临时镜像为一个桌面，随后开始采集。断开或应用退出后恢复登录会话的显示布局。切换可能引起短暂闪屏、显示模式变化和窗口重排。是否单屏按客户端为本次连接声明的屏幕布局判断，传统客户端省略屏幕布局时按单屏处理。已为单一桌面或客户端声明多屏时保持原布局。镜像由 macOS 的应用级临时配置管理，若系统拒绝镜像则报告连接错误。
-
-### 隐私屏
-
-设置页的“显示”和菜单栏弹窗提供“隐私屏”开关，默认关闭；CLI 配置为 `privacy_screen = true`。开启后，已认证的远程连接会遮黑本机全部屏幕，远端采集排除这些遮罩。连接中切换开关立即生效；关闭开关、断开连接、停止服务或退出应用都会撤掉遮罩。它不修改显示器配置，也不阻止本机键盘鼠标输入。
-
-遮罩使用独立、非激活的原生窗口，不抢占前台焦点。若遮罩进程异常退出或 ScreenCaptureKit 无法继续排除遮罩，该连接会结束并清理遮罩；隐私屏启用时不使用无法排除窗口的 CoreGraphics 备用采集。系统录屏状态提示仍然可见。系统锁屏、安全界面和屏幕录制授权提示不属于普通桌面遮罩的保证范围。
-
-`scripts/privacy-screen-probe.swift` 复用正式功能的窗口和启动代码。`--preflight` 只读检查权限、锁屏和屏幕唤醒状态；本机需已解锁且所有屏幕点亮。`--check-focus` 用透明窗口验证焦点。`--run` 显示标记、短暂遮黑并验证遮罩排除，最多 10 秒自动退出；已有远控可能看到测试窗口，运行前请安排好测试时机。
-
-```bash
-swiftc -parse-as-library crates/macrdp-core/native/PrivacyWindow.swift scripts/privacy-screen-probe.swift -o /tmp/privacy-screen-probe
-/tmp/privacy-screen-probe --preflight
-/tmp/privacy-screen-probe --check-focus
-# 仅在同意短暂遮挡后执行：
-/tmp/privacy-screen-probe --run
-```
-
-探针验证普通桌面的窗口排除和焦点；原生回归测试另覆盖开关、连接清理和辅助进程退出，同样会短暂遮挡屏幕：
-
-```bash
-cargo test -p macrdp-core --lib privacy -- --ignored --test-threads=1
-```
-
-系统锁屏、空间切换、全屏应用和显示器插拔仍需针对对应场景验收。
+更多选项见 [Microsoft 的 RDP 属性说明](https://learn.microsoft.com/zh-cn/azure/virtual-desktop/rdp-properties)。
 
 ### 按键映射
 
-在主窗口的“按键映射”页添加、编辑或删除映射。点击“原按键”和“映射为”分别录入单键或组合键，也可通过“选择按键”搜索特殊键和设置修饰键。录入时松开按键完成，Esc 取消，Tab 离开；切换窗口或离开页面会停止录入。远程录入原按键时采集映射前的输入，不执行该按键。多条规则同时生效；保存后立即应用于当前连接，无需重启软件或重新连接，重启后仍会读取已保存的规则。
+| Windows 键盘 | Mac 默认映射 | 使用示例 |
+| --- | --- | --- |
+| Ctrl | Control ⌃ | 按住 Ctrl 再左击可打开上下文菜单 |
+| Alt | Command ⌘ | `Alt + C` 复制，`Alt + V` 粘贴 |
+| Win（界面显示为 Meta） | Option ⌥ | `Win + ←` 按词向左移动光标 |
 
-自定义规则初始为空，未匹配的按键保留原有映射（Ctrl → Control、Alt → Command、Win → Option）。组合键按远程原始输入精确匹配修饰键，并优先于单键规则；单键规则保留同时按住的其他修饰键。
+在“按键映射”页录入“原按键”和“映射为”，也可以通过“选择按键”搜索特殊键。例如，想沿用 Windows 的复制习惯，可以把 `Ctrl + C` 映射为 `Command + C`。
 
----
+松开按键完成录入，按 Esc 取消。保存后当前连接立即生效。组合键按远端原始修饰键精确匹配，优先于单键规则。未匹配的按键沿用默认映射。
+
+### 音频与麦克风
+
+**播放 Mac 的声音**只需在客户端选择“在此计算机上播放”。如果还要用 Windows 麦克风在 Mac 上听写，请完成以下设置。
+
+1. **在 Mac 上安装虚拟麦克风。** 若已安装可跳过。在访达中右击 `macrdp.app`，选择“显示包内容”，打开 `Contents/Resources`，选中 `macrdpMicrophone.driver` 并按 `Command + C` 复制。用 `Command + Shift + G` 前往 `/Library/Audio/Plug-Ins/HAL/`，按 `Command + V` 粘贴。安装需要管理员权限，对这台 Mac 上的所有用户生效。按 [Apple 的驱动加载说明](https://developer.apple.com/documentation/coreaudio/creating-an-audio-server-driver-plug-in)重启 Mac。
+2. **在 Windows 上启用录音。** 确认所需麦克风可用，在“本地资源 → 远程音频 → 设置”中选择“从此计算机录制”，或使用上面的 `audiocapturemode:i:1`。重新连接。
+3. **在 Mac 上检查输入。** 收到客户端音频后，`macrdp Microphone` 才会出现。MacRDP 会尝试将其设为默认输入。如果应用固定使用其他麦克风，请在应用中手动选择它。断开后，若它仍为默认输入，MacRDP 会尝试恢复之前的设备。
+
+### 剪贴板与文件传输
+
+启用剪贴板重定向后，可以在两端复制粘贴文字和图片。传文件时，在 Windows 文件资源管理器或 Mac 访达中复制文件，到另一端的目标文件夹粘贴。默认单个文件上限为 100 MiB。
+
+### 多显示器
+
+在“设置 → 显示”或菜单栏的“远程画面”中选择跟随主屏、指定显示器或全部屏幕。选择立即生效并保存。指定显示器断开时回退到主屏，重新接入后恢复。
+
+- `Ctrl + Alt + Shift + 1…9` 按列表顺序切屏，`Ctrl + Alt + Shift + 0` 显示全部。快捷键使用客户端原始按键，仅临时切换，不覆盖已保存的选择。
+- “全部屏幕”按 Mac 的布局合成一张远程画面。切屏时保留当前连接的画布尺寸，等比缩放后可能出现黑边。
+- 如果客户端声明单屏或没有提供屏幕布局，Mac 上的扩展显示器会临时镜像为一个桌面，可能短暂闪屏或重排窗口。断开或退出后恢复原显示布局。要保留扩展布局，请使用支持并声明多屏的客户端配置。
+
+### 隐私屏
+
+在“设置 → 显示”或菜单栏中开启“隐私屏”。连接通过认证后，本机所有屏幕会被遮黑，远端仍能看到桌面。关闭开关、断开、停止服务或退出应用都会撤掉遮罩。
+
+隐私屏默认关闭。它不会禁用本机键鼠，也不能保证遮住锁屏、安全界面或系统授权提示。系统录屏标志仍可能可见。如果无法继续从远程画面中排除遮罩，连接会结束并清理遮罩。
+
+### 日常管理
+
+- **登录后直接可连**　在“设置 → 通用”中同时开启“登录时自动打开 macrdp”和“打开 macrdp 时启动 RDP 服务”。“静默启动”只决定启动时是否隐藏主窗口。
+- **重启服务**　在控制台或菜单栏点击重启按钮。当前连接会断开，服务重新启动后可重连。留空密码会在重启时生成新的临时密码，请提前设置固定密码。
+- **远控结束后**　在“设置 → 安全”中选择保持现状、恢复连接前状态、关闭显示器、锁定屏幕或锁定并关闭显示器。
+- **查看性能**　菜单栏的 FPS 是实际发送帧率，ms 是画面确认往返时间。展开可查看码率、编码耗时、网络往返时间和流量。
+- **检查更新**　在“关于”页点击“检查更新”，发现新版本后可前往 GitHub 下载。
+
+## 常见问题
+
+**升级后权限开关已打开，仍然看不到画面或无法控制？**
+
+请在 Mac 本机操作。没有画面时检查屏幕录制，键鼠无效时检查辅助功能。系统可能保留了旧版应用的授权。
+
+1. 在“系统设置 → 隐私与安全性”中打开受影响的权限列表，选中旧的 `macrdp` 并点击“−”移除。
+2. 在 MacRDP 的“权限”页点击“在访达中显示当前应用”。用权限列表的“+”添加当前 `macrdp.app`，也可以等应用再次请求授权。
+3. 打开对应开关，返回 MacRDP 重新检测。如果系统要求重新打开应用，请按提示操作。
+
+**无法连接或重启后无法登录？**
+
+确认控制台显示“运行中”，核对 Mac 的 IP、端口和 MacRDP 用户名。若使用临时密码，重启后旧密码会失效。仅登录自启或静默启动不会自动启动 RDP 服务。
+
+**快捷键被 Windows 截获？**
+
+确认远程窗口有焦点，检查 `keyboardhook` 及[按键映射](#按键映射)。例如，默认按 `Ctrl + Alt` 会向 Mac 发送 Control + Command。
+
+**找不到远程麦克风？**
+
+确认[虚拟麦克风已安装](#音频与麦克风)、Windows 允许远程桌面使用麦克风，并且已启用录音重定向。重新连接后再查看 Mac 的“系统设置 → 声音 → 输入”。断开时该设备不会常驻。
+
+## 从源码构建
+
+安装 Rust stable 和 Apple Command Line Tools（或 Xcode），确认包含 macOS SDK、Clang、Swift 5.9+ 和 Swift Package Manager。构建图形应用还需要 Node.js 和 npm，发布流程使用 Node.js 22。在仓库根目录执行以下命令。
+
+```bash
+npm --prefix macrdp-ui ci
+LIBRARY_PATH="$(dirname "$(xcrun --find swiftc)")/../lib/swift/macosx:$(xcrun --sdk macosx --show-sdk-path)/usr/lib/swift" \
+  CARGO_PROFILE_RELEASE_OPT_LEVEL=3 \
+  npm --prefix macrdp-ui run tauri -- build --ci --bundles app,dmg -- --locked
+```
+
+默认产物位于 `macrdp-ui/src-tauri/target/release/bundle/`。若设置了 `CARGO_TARGET_DIR`，请在该目录下查找 `release/bundle/`。构建步骤不会安装应用或驱动。打包和校验流程见[发布工作流](.github/workflows/release.yml)，隐私屏测试见[开发说明](docs/privacy-screen.md#中文)。
+
+## CLI 配置
+
+命令行服务和图形应用可独立运行。图形应用将设置保存在 `~/.macrdp/config-ui.toml`。如需运行 CLI，请先创建 `config.toml`，并确保端口未被其他服务占用。
+
+```toml
+port = 3389
+frame_rate = 60
+resolution = "3840x2160"
+encoder = "auto"
+chroma_mode = "avc420"
+bitrate_mbps = 50
+privacy_screen = false
+```
+
+```bash
+cargo build --release -p macrdp-server
+cargo run --release --bin macrdp-server -- --config ./config.toml
+```
+
+- 示例指定 4K 分辨率，改为 `resolution = "auto"` 可自动选择。`encoder` 也可设为 `"hardware"` 或 `"software"`。
+- 省略凭据时，CLI 会在终端打印临时用户名和密码。要固定凭据，请同时设置 `username` 和 `password`，妥善保管配置文件。
+- 省略 `--config` 时依次查找 `./config.toml`、`~/.config/macrdp/config.toml` 和 `~/Library/Application Support/macrdp/config.toml`。自动生成的 TLS 文件保存在所选配置目录的 `tls/` 下，未找到配置时使用最后一个目录。
 
 ## 项目结构
 
-```
+```text
+macrdp-ui/                          Tauri 应用与 React 界面
 crates/
-├── macrdp-server/       主服务端程序
-├── macrdp-capture/      屏幕采集
-├── macrdp-input/        键鼠注入
-├── macrdp-encode/       视频编码
-├── ironrdp-server-gfx/  RDP 协议层 (IronRDP fork)
-└── ironrdp-acceptor-patched/
-                         RDP 连接接受器
+├── macrdp-server/                  命令行入口
+├── macrdp-core/                    服务生命周期与会话管理
+├── macrdp-capture/                 屏幕采集
+├── macrdp-encode/                  视频编码
+├── macrdp-input/                   键鼠输入与按键映射
+├── macrdp-audio/                   音频转发与虚拟麦克风驱动
+├── macrdp-clipboard/               剪贴板与文件传输
+├── ironrdp-server-gfx/             RDP 服务与图形传输
+└── ironrdp-acceptor-patched/       RDP 连接协商
 ```
-
----
 
 ## 致谢
 
@@ -162,17 +194,6 @@ crates/
 - **[FreeRDP](https://github.com/FreeRDP/FreeRDP)** — 开源 RDP 参考实现。其 AVC444 双流编码方案和 YUV444 B 区域拆分算法是 macrdp 实现的重要参考。
 - **[RustDesk](https://github.com/rustdesk/rustdesk)** — 使用 Rust 编写的开源远程桌面软件。其跨平台屏幕采集和输入注入的架构思路给予了很大启发。
 
----
-
 ## 许可证
 
-本项目采用 **GNU 通用公共许可证 v3.0** 授权 — 详见 [LICENSE](LICENSE)。任何基于本项目的衍生作品必须同样以 GPLv3 开源。
-
----
-
-<details>
-<summary><b>关键词</b></summary>
-
-macOS RDP 服务端, Mac 远程桌面, Mac 远程桌面服务端, 远程桌面协议 macOS, 从 Windows 连接 Mac, 从 Linux 连接 Mac, 从安卓连接 Mac, 远程控制 Mac, Mac 远程访问, Mac 屏幕共享, Apple Silicon 远程桌面, VNC 替代方案, macOS 远程桌面方案, macOS RDP server, Mac remote desktop server, RDP server for Mac, connect to Mac from Windows, remote control Mac, VNC alternative Mac
-
-</details>
+项目采用 [GNU 通用公共许可证 v3.0](LICENSE)。
