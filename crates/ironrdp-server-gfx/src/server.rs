@@ -487,7 +487,7 @@ impl RdpServer {
         self.run_with_listener(&listener).await
     }
 
-    /// Serve a pre-bound listener, including a socket inherited on restart.
+    /// Serve the socket already bound by the application during startup.
     pub async fn run_with_listener(&mut self, listener: &TcpListener) -> Result<()> {
         let local_addr = listener.local_addr()?;
 

@@ -103,16 +103,13 @@ impl ServerHandle {
     /// Current server status.
     pub fn status(&self) -> ServerStatus {
         if self.stopped.load(Ordering::Relaxed) {
-            ServerStatus {
-                running: false,
-                state: "stopped".to_string(),
-                uptime_secs: 0,
-            }
+            ServerStatus::default()
         } else {
             ServerStatus {
                 running: true,
                 state: "running".to_string(),
                 uptime_secs: self.started_at.elapsed().as_secs(),
+                port: Some(self.port),
             }
         }
     }
@@ -263,7 +260,7 @@ fn find_available_port(addr: &str, preferred_port: u16) -> Result<(TcpListener, 
         let port = preferred_port.checked_add(offset)
             .context("Port number overflow")?;
         let bind_addr = format!("{addr}:{port}");
-        match TcpListener::bind(&bind_addr) {
+        match TcpListener::bind((addr, port)) {
             Ok(listener) => {
                 if offset > 0 {
                     tracing::warn!(
@@ -287,7 +284,7 @@ fn find_available_port(addr: &str, preferred_port: u16) -> Result<(TcpListener, 
     anyhow::bail!(
         "No available port found in range {}-{}",
         preferred_port,
-        preferred_port + 99
+        preferred_port.saturating_add(99)
     )
 }
 
@@ -325,6 +322,7 @@ async fn with_startup_status<T>(
         running: true,
         state: "starting".to_string(),
         uptime_secs: 0,
+        port: None,
     });
 
     let result = startup.await;
@@ -339,6 +337,7 @@ async fn with_startup_status<T>(
         running,
         state: state.to_string(),
         uptime_secs: 0,
+        port: None,
     });
     result
 }
@@ -391,10 +390,12 @@ async fn start_server_inner(
     let gfx_state = Arc::new(Mutex::new(GfxState::new(width, height, mode_444)));
     gfx_state.lock().unwrap().max_qp = config.max_qp;
 
+    let address = config.bind_address.trim();
+    let address = if address.is_empty() { "0.0.0.0" } else { address };
     let (listener, port) = if let Some(old) = previous {
-        (restart_listener(&old.listener, "0.0.0.0")?, old.port)
+        (restart_listener(&old.listener, address)?, old.port)
     } else {
-        find_available_port("0.0.0.0", config.port)?
+        find_available_port(address, config.port)?
     };
     let bind_addr = listener.local_addr()?;
     listener.set_nonblocking(true)?;
@@ -750,6 +751,7 @@ fn run_server_thread(args: ServerThreadArgs) -> bool {
                         running: false,
                         state: "error".to_string(),
                         uptime_secs: 0,
+                        port: None,
                     });
                 }
                 false

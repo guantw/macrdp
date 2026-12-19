@@ -48,11 +48,10 @@ pub async fn start_server(app: tauri::AppHandle) -> Result<ServerStatus, String>
     let port = handle.port();
     tracing::info!(port, "Server started successfully");
 
-    // Store the handle
+    let status = handle.status();
+    *state.status.lock().unwrap() = status.clone();
     *guard = Some(handle);
 
-    // Emit status update
-    let status = state.status.lock().unwrap().clone();
     let _ = app.emit("server-status", &status);
 
     Ok(status)
@@ -101,6 +100,7 @@ pub async fn stop_server(
             running: true,
             state: "stopping".to_string(),
             uptime_secs: handle.status().uptime_secs,
+            port: Some(handle.port()),
         };
         *state.status.lock().unwrap() = stopping.clone();
         let _ = app.emit("server-status", &stopping);
@@ -117,6 +117,7 @@ pub async fn stop_server(
         status.running = false;
         status.state = "stopped".to_string();
         status.uptime_secs = 0;
+        status.port = None;
     }
     let _ = app.emit(
         "server-status",
@@ -237,16 +238,23 @@ pub async fn set_config(
     tracing::info!(%key, "Updating configuration");
 
     let mut guard = state.server_handle.lock().await;
-    let restart_required = {
+    let (restart_required, previous_port) = {
         let mut config = state.ui_config.lock().await;
         let mut updated = config.clone();
         let restart = updated.set_field(&key, &value)?;
+        if (key == "port" && updated.port == config.port)
+            || (matches!(key.as_str(), "username" | "password")
+                && updated.username == config.username && updated.password == config.password)
+        {
+            return Ok(SetConfigResponse { restart_required: false });
+        }
+        let previous_port = config.port;
         updated.save()?;
         *config = updated;
-        restart
+        (restart, previous_port)
     };
 
-    // Hot-update: push changes to running server
+    // Serialize configuration with start/stop and any port migration.
     {
         if let Some(handle) = guard.as_ref() {
             let config = state.ui_config.lock().await;
@@ -273,25 +281,25 @@ pub async fn set_config(
         }
     }
 
-    // Seamless port migration: start new port first, then stop old
     if key == "port" {
-        if guard.is_some() {
-            tracing::info!("Port changed, starting new listener before releasing old");
+        if let Some(old) = guard.as_ref().filter(|handle| handle.status().running) {
             let config = state.ui_config.lock().await.to_server_config();
-            let bridge = TauriEventBridge::new(app.clone());
-            match macrdp_core::start_server(config, bridge).await {
-                Ok(new_handle) => {
-                    let new_port = new_handle.port();
-                    // Swap: store new handle, then stop old
-                    let old = guard.replace(new_handle);
-                    if let Some(old) = old {
-                        let old_port = old.port();
-                        let _ = old.stop().await;
-                        tracing::info!(old_port, new_port, "Seamless port migration complete");
-                    }
+            if old.port() != config.port {
+                let bridge = TauriEventBridge::new(app.clone());
+                let result = macrdp_core::start_server(config, bridge).await;
+                if let Ok(new_handle) = &result {
+                    old.stop().await.map_err(|error| error.to_string())?;
+                    *guard = Some(Arc::clone(new_handle));
                 }
-                Err(e) => {
-                    tracing::error!("Failed to start on new port: {e}, keeping old");
+                // Both a failed start and the old server's shutdown emit status changes.
+                let status = guard.as_ref().unwrap().status();
+                *state.status.lock().unwrap() = status.clone();
+                let _ = app.emit("server-status", &status);
+                if let Err(error) = result {
+                    let mut config = state.ui_config.lock().await;
+                    config.port = previous_port;
+                    config.save().map_err(|save| format!("Port change failed: {error:#}. Could not restore configuration: {save}"))?;
+                    return Err(format!("Port change failed, previous listener retained: {error:#}"));
                 }
             }
         }

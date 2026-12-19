@@ -70,6 +70,7 @@ const selectItems = {
 
 function Settings() {
   const [config, setConfig] = useState<UiConfig | null>(null);
+  const [portDraft, setPortDraft] = useState<string | null>(null);
   const [launchAtLogin, setLaunchAtLogin] = useState<boolean | null>(null);
   const [savingLogin, setSavingLogin] = useState(false);
   const [error, setError] = useState("");
@@ -250,8 +251,24 @@ function Settings() {
             <SettingRow label="端口">
               <Input
                 type="number"
-                value={config.port}
-                onChange={(e) => updateConfig("port", parseInt(e.target.value, 10))}
+                min={0}
+                max={65535}
+                required
+                value={portDraft ?? config.port}
+                onChange={(e) => setPortDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") e.currentTarget.blur();
+                }}
+                onBlur={(e) => {
+                  if (portDraft === null) return;
+                  setPortDraft(null);
+                  if (!e.currentTarget.validity.valid) {
+                    setError("端口必须是 0 到 65535 之间的整数");
+                    return;
+                  }
+                  const port = e.currentTarget.valueAsNumber;
+                  if (port !== config.port) void updateConfig("port", port);
+                }}
                 className="h-7 w-[120px] text-xs"
               />
             </SettingRow>

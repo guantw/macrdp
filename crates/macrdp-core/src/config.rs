@@ -58,6 +58,7 @@ impl Default for ClipboardConfig {
 #[serde(default)]
 pub struct ServerConfig {
     pub port: u16,
+    pub bind_address: String,
     pub frame_rate: u32,
     /// Resolution width (0 = auto-detect from display)
     pub width: u32,
@@ -111,6 +112,7 @@ impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             port: 3389,
+            bind_address: "0.0.0.0".into(),
             frame_rate: 60,
             width: 0,
             height: 0,

@@ -8,6 +8,7 @@ pub struct ServerStatus {
     pub running: bool,
     pub state: String,
     pub uptime_secs: u64,
+    pub port: Option<u16>,
 }
 
 impl Default for ServerStatus {
@@ -16,6 +17,7 @@ impl Default for ServerStatus {
             running: false,
             state: "stopped".to_string(),
             uptime_secs: 0,
+            port: None,
         }
     }
 }

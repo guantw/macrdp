@@ -9,8 +9,8 @@ use tokio::sync::Notify;
 #[command(name = "macrdp", about = "macOS RDP Server")]
 struct Cli {
     /// TCP port to listen on
-    #[arg(short, long, default_value_t = 3389)]
-    port: u16,
+    #[arg(short, long)]
+    port: Option<u16>,
 
     /// Path to config file
     #[arg(short, long)]
@@ -33,8 +33,8 @@ impl Cli {
     /// Load config from file, then apply CLI overrides
     fn load_config(&self) -> Result<ServerConfig> {
         let mut config = ServerConfig::load_from_file(self.config.as_deref())?;
-        if self.port != 3389 {
-            config.port = self.port;
+        if let Some(port) = self.port {
+            config.port = port;
         }
         if let Some(fps) = self.frame_rate {
             config.frame_rate = fps;

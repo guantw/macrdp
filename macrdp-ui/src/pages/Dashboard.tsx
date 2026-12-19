@@ -24,7 +24,7 @@ function Dashboard() {
   );
   const avgEncodeMs = metricsAvailable ? metrics.avg_encode_ms : undefined;
   const encodeHistory = useMetricHistory(avgEncodeMs, metrics?.timestamp);
-  const port = config?.port ?? 3389;
+  const port = status.port ?? config?.port ?? 3389;
 
   useEffect(() => {
     api.getConfig().then(setConfig).catch(console.error);

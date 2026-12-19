@@ -131,10 +131,8 @@ impl UiConfig {
                     .map_err(|error| format!("Invalid keyboard mappings: {error}"))?;
             }
             "port" => {
-                self.port = value
-                    .as_u64()
-                    .ok_or("port must be a number")?
-                    as u16;
+                self.port = value.as_u64().and_then(|port| u16::try_from(port).ok())
+                    .ok_or("port must be between 0 and 65535")?;
             }
             "frame_rate" => {
                 self.frame_rate = value
@@ -161,10 +159,12 @@ impl UiConfig {
                     .to_string();
             }
             "bind_address" => {
-                self.bind_address = value
-                    .as_str()
-                    .ok_or("bind_address must be a string")?
-                    .to_string();
+                let address = value.as_str().ok_or("bind_address must be a string")?.trim();
+                let address = if address.is_empty() { "0.0.0.0" } else { address };
+                if address != self.bind_address {
+                    self.bind_address = address.to_string();
+                    return Ok(true);
+                }
             }
             "max_connections" => {
                 self.max_connections = value
@@ -234,6 +234,7 @@ impl UiConfig {
     pub fn to_server_config(&self) -> macrdp_core::ServerConfig {
         macrdp_core::ServerConfig {
             port: self.port,
+            bind_address: self.bind_address.clone(),
             frame_rate: self.frame_rate,
             width: 0,  // auto-detect
             height: 0, // auto-detect
