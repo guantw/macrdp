@@ -57,21 +57,24 @@ impl FileTransferManager {
         self.local_files = paths;
     }
 
-    pub fn build_file_list(&self) -> PackedFileList {
-        let files = self
-            .local_files
-            .iter()
-            .filter_map(|path| {
-                let meta = fs::metadata(path).ok()?;
-                let name = path.file_name()?.to_string_lossy().to_string();
-                Some(FileDescriptor {
-                    name,
-                    file_size: Some(meta.len()),
-                    attributes: None,
-                    last_write_time: None,
-                })
-            })
-            .collect();
+    pub fn build_file_list(&mut self) -> PackedFileList {
+        let mut files = Vec::new();
+        // FileContentsRequest.index refers to the advertised list, including after filtering.
+        self.local_files.retain(|path| {
+            let (Ok(meta), Some(name)) = (fs::metadata(path), path.file_name()) else {
+                return false;
+            };
+            if !meta.is_file() || meta.len() > self.max_file_size {
+                return false;
+            }
+            files.push(FileDescriptor {
+                name: name.to_string_lossy().into_owned(),
+                file_size: Some(meta.len()),
+                attributes: None,
+                last_write_time: None,
+            });
+            true
+        });
         PackedFileList { files }
     }
 

@@ -9,12 +9,13 @@ pub fn read_file_range(
     length: u32,
     max_file_size: u64,
 ) -> anyhow::Result<Vec<u8>> {
-    let meta = fs::metadata(path)?;
+    let mut file = fs::File::open(path)?;
+    let meta = file.metadata()?;
     if meta.len() > max_file_size {
         anyhow::bail!("File exceeds maximum size limit");
     }
 
-    let mut file = fs::File::open(path)?;
+    let length = u64::from(length).min(meta.len().saturating_sub(offset));
     file.seek(SeekFrom::Start(offset))?;
     let mut buf = vec![0u8; length as usize];
     let bytes_read = file.read(&mut buf)?;
@@ -35,6 +36,7 @@ mod tests {
 
         let data = read_file_range(&path, 3, 4, 1024).unwrap();
         assert_eq!(data, b"3456");
+        assert_eq!(read_file_range(&path, 8, u32::MAX, 1024).unwrap(), b"89");
 
         std::fs::remove_dir_all(&dir).ok();
     }
