@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
+use bytes::{Bytes, BytesMut};
 use core_foundation::{base::TCFType, string::CFString, uuid::{CFUUID, CFUUIDCreateString, CFUUIDRef}};
 use core_graphics::display::CGDisplay;
 use screencapturekit::prelude::SCWindow;
@@ -154,12 +155,22 @@ impl DesktopLayout {
     }
 }
 
+// The encoder and the idle repaint cache can still hold the last immutable image.
+// Each alternating buffer needs this frame's changes plus those from the previous frame.
+#[derive(Default)]
+struct CompositeCanvas {
+    buffers: [Bytes; 2],
+    previous: Vec<Rect>,
+    pending: Vec<Rect>,
+}
+
 /// One stream per selected display. Single-display NV12 stays zero-copy; multiple
 /// BGRA streams are placed into one canvas so every RDP client can access all screens.
 pub struct DesktopCapturer {
     pub layout: DesktopLayout,
     streams: Vec<ScreenCapturer>,
     frames: Vec<Option<CapturedFrame>>,
+    canvas: CompositeCanvas,
     geometry: Vec<DisplayGeometry>,
     config: CaptureConfig,
     excluded_window_ids: Vec<u32>,
@@ -225,7 +236,7 @@ impl DesktopCapturer {
             streams.push(ScreenCapturer::for_display(tile_config, audio_tx.take(), Arc::clone(&stop_requested), display, &excluded_windows).await?);
         }
         let frames = (0..streams.len()).map(|_| None).collect();
-        Ok(Self { layout, streams, frames, geometry: Vec::new(), config,
+        Ok(Self { layout, streams, frames, canvas: CompositeCanvas::default(), geometry: Vec::new(), config,
             excluded_window_ids, next_composite_at: tokio::time::Instant::now() })
     }
 
@@ -248,10 +259,30 @@ impl DesktopCapturer {
                 logical: (a.display.x, a.display.y, a.display.width as f64, a.display.height as f64),
             }).collect();
         }
-        self.geometry[index] = DisplayGeometry {
+        let geometry = DisplayGeometry {
             pixels: (area.rect.x as f64 + x, area.rect.y as f64 + y, w, h),
             logical: (area.display.x, area.display.y, lw, lh),
         };
+        if self.frames.len() > 1 {
+            let tile = &area.rect;
+            let pending = &mut self.canvas.pending;
+            let before = pending.len();
+            if self.geometry[index] == geometry && self.frames[index].as_ref()
+                .is_some_and(|old| (old.width, old.height) == (frame.width, frame.height))
+            {
+                for rect in &frame.dirty_rects {
+                    let width = rect.width.min(tile.width.saturating_sub(rect.x));
+                    let height = rect.height.min(tile.height.saturating_sub(rect.y));
+                    if width != 0 && height != 0 {
+                        pending.push(Rect { x: tile.x + rect.x, y: tile.y + rect.y, width, height });
+                    }
+                }
+            }
+            // Unknown damage or new geometry invalidates only this screen.
+            if pending.len() == before { pending.push(tile.clone()); }
+            crate::compact_dirty_rects(pending);
+        }
+        self.geometry[index] = geometry;
         self.frames[index] = Some(frame);
     }
 
@@ -259,21 +290,57 @@ impl DesktopCapturer {
         if self.frames.iter().any(Option::is_none) { return None; }
         if self.frames.len() == 1 { return self.frames[0].take().map(CaptureEvent::Frame); }
         let stride = self.layout.width as usize * 4;
-        let mut pixels = vec![0; stride * self.layout.height as usize];
+        let canvas = &mut self.canvas;
+        let first = canvas.buffers[0].is_empty();
+        let mut changes = std::mem::take(&mut canvas.pending);
+        let mut redraw = std::mem::take(&mut canvas.previous);
+        let mut pixels = std::mem::take(&mut canvas.buffers[1]).try_into_mut().unwrap_or_default();
+        if pixels.is_empty() {
+            // First use, or an older frame is still in flight. Start with black gaps.
+            pixels = BytesMut::zeroed(stride * self.layout.height as usize);
+            redraw.clear();
+            redraw.push(Rect { x: 0, y: 0, width: self.layout.width, height: self.layout.height });
+        } else {
+            redraw.extend_from_slice(&changes);
+            crate::compact_dirty_rects(&mut redraw);
+        }
         let mut timestamp_us = 0;
         for (area, frame) in self.layout.areas.iter().zip(&self.frames) {
             let frame = frame.as_ref().unwrap();
             let data = frame.data.as_bgra_bytes()?;
-            let w = frame.width.min(area.rect.width) as usize * 4;
-            for y in 0..frame.height.min(area.rect.height) as usize {
-                let dst = (area.rect.y as usize + y) * stride + area.rect.x as usize * 4;
-                pixels[dst..dst + w].copy_from_slice(&data[y * frame.stride..y * frame.stride + w]);
+            let tile = &area.rect;
+            for rect in &redraw {
+                let x = tile.x.max(rect.x);
+                let y = tile.y.max(rect.y);
+                let right = (tile.x + tile.width).min(rect.x + rect.width);
+                let bottom = (tile.y + tile.height).min(rect.y + rect.height);
+                if x >= right || y >= bottom { continue; }
+                let local_x = x - tile.x;
+                let copy = (right - x).min(frame.width.saturating_sub(local_x)) as usize * 4;
+                for row in y..bottom {
+                    let start = row as usize * stride + x as usize * 4;
+                    let dst = &mut pixels[start..start + (right - x) as usize * 4];
+                    let local_y = row - tile.y;
+                    if local_y >= frame.height || copy == 0 {
+                        dst.fill(0);
+                        continue;
+                    }
+                    let src = local_y as usize * frame.stride + local_x as usize * 4;
+                    dst[..copy].copy_from_slice(&data[src..src + copy]);
+                    dst[copy..].fill(0);
+                }
             }
             timestamp_us = timestamp_us.max(frame.timestamp_us);
         }
+        canvas.buffers[1] = std::mem::replace(&mut canvas.buffers[0], pixels.freeze());
+        canvas.previous.clone_from(&changes);
+        // Empty is the full-frame signal used by uncompressed GFX pacing.
+        if first || self.layout.areas.iter().all(|area| changes.contains(&area.rect)) {
+            changes.clear();
+        }
         Some(CaptureEvent::Frame(CapturedFrame {
             width: self.layout.width, height: self.layout.height, stride, timestamp_us,
-            data: FrameData::Raw(pixels.into()), dirty_rects: vec![],
+            data: FrameData::Raw(canvas.buffers[0].clone()), dirty_rects: changes,
         }))
     }
 
@@ -286,6 +353,11 @@ impl DesktopCapturer {
             match event? {
                 CaptureEvent::Idle => return Some(CaptureEvent::Idle),
                 CaptureEvent::Frame(frame) => self.record(index, frame, false),
+            }
+            // The single-screen sender merges pending dirty rects with this frame.
+            // Replacing it here would lose the older frame's changes.
+            if !self.is_composite() {
+                return self.compose();
             }
             // Use the most recent frame from each screen; one idle screen must not
             // hold back changes on another, nor erase its last complete image.
@@ -433,7 +505,7 @@ mod tests {
             DisplayInfo { id: 2, uuid: "2".into(), primary: false, x: -2.0, y: 1.0, width: 2, height: 1, pixel_width: 2, pixel_height: 1 },
         ];
         let layout = DesktopLayout::new(available, &DisplayTarget::All, 4, 2).unwrap();
-        let mut cap = DesktopCapturer { layout, streams: vec![], frames: vec![None, None], geometry: vec![],
+        let mut cap = DesktopCapturer { layout, streams: vec![], frames: vec![None, None], canvas: CompositeCanvas::default(), geometry: vec![],
             config: CaptureConfig { width: 4, height: 2, frame_rate: 30, pixel_format: CapturePixelFormat::Bgra, show_cursor: false },
             excluded_window_ids: Vec::new(), next_composite_at: tokio::time::Instant::now() };
         let frame = |height, value| CapturedFrame { width: 2, height, stride: 12, timestamp_us: 1,
@@ -446,5 +518,25 @@ mod tests {
         cap.record(0, frame(2, 30), true);
         let CaptureEvent::Frame(second) = cap.compose().unwrap() else { panic!() };
         assert_eq!(&second.data.as_bgra_bytes().unwrap()[16..32], &[20,20,20,20,20,20,20,20,30,30,30,30,30,30,30,30]);
+        assert_eq!(second.dirty_rects, [Rect { x: 2, y: 0, width: 2, height: 2 }]);
+        let original = first.data.as_bgra_bytes().unwrap().as_ptr();
+        drop(first);
+        let mut left = frame(1, 20);
+        left.data = FrameData::Raw(vec![20,20,20,20,40,40,40,40,0,0,0,0].into());
+        left.dirty_rects.push(Rect { x: 1, y: 0, width: 1, height: 1 });
+        cap.record(1, left, true);
+        let CaptureEvent::Frame(third) = cap.compose().unwrap() else { panic!() };
+        let pixels = third.data.as_bgra_bytes().unwrap();
+        assert_eq!(pixels.as_ptr(), original, "reuse the released canvas");
+        assert_eq!(third.dirty_rects, [Rect { x: 1, y: 1, width: 1, height: 1 }]);
+        assert_eq!(&pixels[16..32], &[20,20,20,20,40,40,40,40,30,30,30,30,30,30,30,30]);
+        // Both buffers are still in use when the next full refresh arrives.
+        cap.record(0, frame(2, 50), true);
+        cap.record(1, frame(1, 60), true);
+        let CaptureEvent::Frame(full) = cap.compose().unwrap() else { panic!() };
+        assert!(full.dirty_rects.is_empty());
+        assert_eq!(&full.data.as_bgra_bytes().unwrap()[20..24], &[60; 4]);
+        assert_eq!(&second.data.as_bgra_bytes().unwrap()[20..24], &[20; 4]);
+        assert_eq!(&pixels[20..24], &[40; 4]);
     }
 }
