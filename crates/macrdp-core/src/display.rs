@@ -1438,6 +1438,8 @@ impl MacDisplayUpdates {
                     Err(e) => {
                         macrdp_encode::warn_limited!(display_frame = self.display_frame_count, "H.264 encode failed: {e}");
                         self.keyframe_requested |= force_kf;
+                        self.last_frame_cache = Some(cache);
+                        self.cache_unsent = true;
                         return Ok(None);
                     }
                 }
