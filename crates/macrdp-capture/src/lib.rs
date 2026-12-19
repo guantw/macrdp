@@ -491,6 +491,7 @@ impl SCStreamOutputTrait for AudioOutputHandler {
             (48000u32, 2u16)
         };
 
+        if sample_rate == 0 || channels == 0 { return; }
         let num_buffers = audio_buffer_list.num_buffers();
 
         // SCK delivers stereo as a single interleaved buffer (num_buffers == 1, number_channels == 2)
@@ -520,7 +521,7 @@ impl SCStreamOutputTrait for AudioOutputHandler {
             if channel_bufs.is_empty() {
                 return;
             }
-            let n = channel_bufs[0].len();
+            let n = channel_bufs.iter().map(|ch| ch.len()).min().unwrap();
             let mut out = Vec::with_capacity(n * channel_bufs.len());
             for i in 0..n {
                 for ch in &channel_bufs {
@@ -530,11 +531,7 @@ impl SCStreamOutputTrait for AudioOutputHandler {
             out
         };
 
-        let num_samples = if channels > 0 {
-            interleaved_data.len() / channels as usize
-        } else {
-            interleaved_data.len()
-        };
+        let num_samples = interleaved_data.len() / channels as usize;
 
         let frame = AudioFrame {
             data: interleaved_data,

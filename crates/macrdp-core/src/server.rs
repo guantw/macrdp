@@ -348,6 +348,13 @@ async fn start_server_inner(
     perf_stats: Option<SharedPerfStats>,
     previous: Option<&ServerHandle>,
 ) -> Result<Arc<ServerHandle>> {
+    if config.audio.enabled {
+        let audio = &config.audio;
+        anyhow::ensure!(audio.sample_rate > 0 && audio.channels > 0
+            && audio.channels.checked_mul(2).is_some()
+            && audio.sample_rate.checked_mul(u32::from(audio.channels) * 2).is_some(),
+            "Invalid PCM sample rate or channel count");
+    }
     // Check and request permissions
     let perms = permissions::request_permissions();
     tracing::info!(?perms, "Permission status");

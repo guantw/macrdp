@@ -23,6 +23,9 @@ async fn audio_loop(
     let mut ring_buffer: VecDeque<f32> = VecDeque::with_capacity(frame_size_interleaved * 4);
     let mut base_timestamp_ms: Option<u64> = None;
     let mut samples_sent: u64 = 0;
+    // Keep the fractional sample across capture callbacks (e.g. 48 kHz to 44.1 kHz).
+    let mut phase = 0u32;
+    let mut sum = [0.0f32; 2];
 
     tracing::info!(
         frame_size_interleaved,
@@ -35,7 +38,34 @@ async fn audio_loop(
         if base_timestamp_ms.is_none() {
             base_timestamp_ms = Some(frame.timestamp_ms);
         }
-        ring_buffer.extend(frame.data.iter());
+        if frame.channels == channels && frame.sample_rate == sample_rate {
+            ring_buffer.extend(frame.data);
+        } else {
+            // SCK supplies mono or stereo. Average each output sample over the
+            // corresponding input interval, then mix stereo down for a mono client.
+            for input in frame.data.chunks_exact(usize::from(frame.channels)) {
+                let mut remaining = sample_rate;
+                while remaining > 0 {
+                    let weight = remaining.min(frame.sample_rate - phase);
+                    sum[0] += input[0] * weight as f32;
+                    sum[1] += *input.last().unwrap() * weight as f32;
+                    remaining -= weight;
+                    phase += weight;
+                    if phase == frame.sample_rate {
+                        let left = sum[0] / phase as f32;
+                        let right = sum[1] / phase as f32;
+                        if channels == 1 {
+                            ring_buffer.push_back((left + right) * 0.5);
+                        } else {
+                            ring_buffer.extend([left, right]);
+                            ring_buffer.resize(ring_buffer.len() + usize::from(channels - 2), 0.);
+                        }
+                        phase = 0;
+                        sum = [0.0; 2];
+                    }
+                }
+            }
+        }
 
         while ring_buffer.len() >= frame_size_interleaved {
             let chunk: Vec<f32> = ring_buffer.drain(..frame_size_interleaved).collect();
@@ -167,7 +197,7 @@ impl SoundServerFactory for MacAudioFactory {
         let channels = self.channels;
         let sample_rate = self.sample_rate;
         // 20ms frame: sample_rate/50 samples per channel * channels
-        let frame_size_interleaved = (sample_rate as usize / 50) * channels as usize;
+        let frame_size_interleaved = (sample_rate as usize / 50).max(1) * channels as usize;
 
         // Create a fresh channel for this connection
         let (tx, rx) = mpsc::channel::<AudioFrame>(32);
@@ -200,6 +230,24 @@ mod tests {
             bits_per_sample: 16,
             data: None,
         }
+    }
+
+    #[tokio::test]
+    async fn captured_stereo_matches_configured_mono_rate_across_callbacks() {
+        let (audio_tx, audio_rx) = mpsc::channel(2);
+        let (events, mut output) = mpsc::unbounded_channel();
+        for count in [511, 449] {
+            audio_tx.send(AudioFrame {
+                data: [1., -1.].repeat(count), channels: 2, sample_rate: 48000,
+                num_samples: count, timestamp_ms: 100,
+            }).await.unwrap();
+        }
+        drop(audio_tx);
+        audio_loop(audio_rx, events, 882, 1, 44100).await;
+        let Some(ServerEvent::Rdpsnd(RdpsndServerMessage::Wave(data, 100))) = output.recv().await
+            else { panic!("expected one 20 ms PCM packet"); };
+        assert_eq!(data, vec![0; 882 * 2]);
+        assert!(output.recv().await.is_none());
     }
 
     #[test]
