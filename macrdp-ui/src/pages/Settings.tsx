@@ -387,6 +387,14 @@ function Settings() {
               />
             </SettingRow>
 
+            <SettingRow label="静默启动">
+              <Switch
+                aria-label="静默启动"
+                checked={config.silent_start}
+                onCheckedChange={(enabled) => updateConfig("silent_start", enabled)}
+              />
+            </SettingRow>
+
             <SettingRow label="日志级别">
               <Select
                 items={selectItems.logLevel}

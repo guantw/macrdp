@@ -72,6 +72,7 @@ export interface UiConfig {
   show_cursor: boolean;
   log_level: string;
   theme: string;
+  silent_start: boolean;
   start_server_on_launch: boolean;
   tls_cert_path: string;
   tls_key_path: string;

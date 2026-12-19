@@ -34,6 +34,7 @@ pub struct UiConfig {
     // ── Application ─────────────────────────────────────────
     pub log_level: String,
     pub theme: String,
+    pub silent_start: bool,
     pub start_server_on_launch: bool,
     pub keyboard_mappings: macrdp_core::KeyboardMappings,
 }
@@ -58,6 +59,7 @@ impl Default for UiConfig {
             show_cursor: false,
             log_level: "warn".to_string(),
             theme: "system".to_string(),
+            silent_start: false,
             start_server_on_launch: false,
             keyboard_mappings: macrdp_core::KeyboardMappings::default(),
         }
@@ -214,6 +216,9 @@ impl UiConfig {
                     .ok_or("theme must be a string")?
                     .to_string();
             }
+            "silent_start" => {
+                self.silent_start = value.as_bool().ok_or("silent_start must be a boolean")?;
+            }
             "start_server_on_launch" => {
                 self.start_server_on_launch = value
                     .as_bool()
@@ -273,12 +278,15 @@ mod tests {
         std::fs::write(&path, "autostart = true\nport = 13389\n").unwrap();
         let mut config = UiConfig::load_from(&path).unwrap();
         assert!(!config.start_server_on_launch);
+        assert!(!config.silent_start);
 
         for enabled in [true, false] {
+            assert!(!config.set_field("silent_start", &json!(!enabled)).unwrap());
             assert!(!config.set_field("start_server_on_launch", &json!(enabled)).unwrap());
             config.save_to(&path).unwrap();
             config = UiConfig::load_from(&path).unwrap();
             assert_eq!(config.start_server_on_launch, enabled);
+            assert_eq!(config.silent_start, !enabled);
             assert_eq!(config.port, 13389);
         }
     }

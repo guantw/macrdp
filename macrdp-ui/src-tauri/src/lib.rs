@@ -16,6 +16,16 @@ use database::Database;
 pub fn run() {
     // Load UI config early to get log level
     let ui_config = ui_config::UiConfig::load().unwrap_or_default();
+    let mut context = tauri::generate_context!();
+    if ui_config.silent_start {
+        // Set visibility before Tauri creates the window to avoid a startup flash.
+        for window in &mut context.config_mut().app.windows {
+            if window.label == "main" {
+                window.visible = false;
+                window.focus = false;
+            }
+        }
+    }
     let log_level = ui_config.log_level.clone();
     let mut filter = format!("macrdp_ui={log_level},macrdp_core={log_level},{log_level}");
     if log_level == "warn" {
@@ -134,7 +144,7 @@ pub fn run() {
             commands::get_autostart,
             commands::set_autostart,
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while building macrdp-ui");
 
     // Set the runtime policy before launch so it does not override LSUIElement.
