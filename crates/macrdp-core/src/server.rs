@@ -537,13 +537,32 @@ async fn start_server_inner(
     Ok(handle)
 }
 
+fn resolve_credentials(configured: Option<(String, String)>) -> ironrdp_server::Credentials {
+    let (username, password) = configured.unwrap_or_else(|| {
+        use rand::Rng;
+        let mut rng = rand::rng();
+        let alphabet = b"0123456789abcdefghijklmnopqrstuvwxyz";
+        let password: String = (0..8)
+            .map(|_| alphabet[rng.random_range(0..alphabet.len())] as char)
+            .collect();
+        let user = "macrdp".to_string();
+        tracing::warn!("No credentials in config, using generated credentials");
+        println!("\n  ┌──────────────────────────────────┐");
+        println!("  │  Username: {:<22}│", &user);
+        println!("  │  Password: {:<22}│", &password);
+        println!("  └──────────────────────────────────┘\n");
+        (user, password)
+    });
+    ironrdp_server::Credentials { username, password, domain: None }
+}
+
 /// Runs the RDP server entirely on the current thread. Called from the dedicated
 /// server thread. Constructs the !Send RdpServer here so it never crosses thread
 /// boundaries. Returns whether it exited in response to a stop request.
 fn run_server_thread(args: ServerThreadArgs) -> bool {
     use crate::display::MacDisplay;
     use crate::handler::MacInputHandler;
-    use ironrdp_server::{Credentials, RdpServer};
+    use ironrdp_server::RdpServer;
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -638,45 +657,9 @@ fn run_server_thread(args: ServerThreadArgs) -> bool {
 
         server.set_gfx_state(Arc::clone(&args.gfx_state));
 
-        // Credentials
-        let (username, password) = match (&args.config.username, &args.config.password) {
-            (Some(u), Some(p)) => (u.clone(), p.clone()),
-            _ => {
-                let seed = std::process::id() as u64
-                    ^ std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap()
-                        .as_nanos() as u64;
-                let random_pass: String = (0..8)
-                    .map(|i| {
-                        let v = ((seed
-                            .wrapping_mul(6364136223846793005)
-                            .wrapping_add(i * 1442695040888963407))
-                            >> (i * 5 + 3))
-                            % 36;
-                        if v < 10 {
-                            (b'0' + v as u8) as char
-                        } else {
-                            (b'a' + (v - 10) as u8) as char
-                        }
-                    })
-                    .collect();
-                let user = "macrdp".to_string();
-                tracing::warn!("No credentials in config — using generated credentials:");
-                println!("\n  ┌──────────────────────────────────┐");
-                println!("  │  Username: {:<22}│", &user);
-                println!("  │  Password: {:<22}│", &random_pass);
-                println!("  └──────────────────────────────────┘\n");
-                tracing::info!("Set [username] and [password] in ~/.config/macrdp/config.toml to use fixed credentials");
-                (user, random_pass)
-            }
-        };
-        server.set_credentials(Some(Credentials {
-            username: username.clone(),
-            password: password.clone(),
-            domain: None,
-        }));
-        tracing::info!("Authentication configured for user: {}", username);
+        let credentials = resolve_credentials(args.config.username.zip(args.config.password));
+        tracing::info!(username = %credentials.username, "Authentication configured");
+        server.set_credentials(Some(credentials));
 
         let listener = match tokio::net::TcpListener::from_std(args.listener) {
             Ok(listener) => Arc::new(listener),
@@ -747,7 +730,7 @@ fn run_server_thread(args: ServerThreadArgs) -> bool {
                     ConfigUpdate::Credentials { username, password } => {
                         tracing::info!(%username, "Hot-update: credentials");
                         let _ = ev_sender.send(ironrdp_server::ServerEvent::SetCredentials(
-                            ironrdp_server::Credentials { username, password, domain: None }
+                            resolve_credentials((!password.is_empty()).then_some((username, password)))
                         ));
                     }
                 }
