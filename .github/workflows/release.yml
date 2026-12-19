@@ -6,86 +6,87 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-macos:
-    strategy:
-      matrix:
-        include:
-          - runner: macos-latest
-            target: aarch64-apple-darwin
-            arch: aarch64
-          - runner: macos-15-intel
-            target: x86_64-apple-darwin
-            arch: x86_64
-
-    runs-on: ${{ matrix.runner }}
+    runs-on: macos-26
+    env:
+      APPLE_SIGNING_IDENTITY: "-"
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: "3"
+      CARGO_PROFILE_TEST_DEBUG: "0"
 
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust
-        uses: dtolnay/rust-action/setup@v1
+      - uses: actions/checkout@v6
         with:
-          toolchain: stable
-          targets: ${{ matrix.target }}
+          persist-credentials: false
 
-      - name: Rust cache
-        uses: swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Configure native Apple Silicon build
+        run: |
+          test "$(uname -m)" = arm64
+          echo "CARGO_TARGET_DIR=$RUNNER_TEMP/macrdp-target" >> "$GITHUB_ENV"
+          echo "LIBRARY_PATH=$(dirname "$(xcrun --find swiftc)")/../lib/swift/macosx:$(xcrun --sdk macosx --show-sdk-path)/usr/lib/swift" >> "$GITHUB_ENV"
+
+      - uses: Swatinem/rust-cache@v2
         with:
+          # Reuse downloaded crates without restoring a previous app or DMG.
+          cache-targets: false
           workspaces: |
             .
             macrdp-ui/src-tauri
 
-      - name: Install Node.js
-        uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
           cache-dependency-path: macrdp-ui/package-lock.json
 
       - name: Install frontend dependencies
-        run: cd macrdp-ui && npm ci
+        run: npm --prefix macrdp-ui ci
 
-      - name: Build CLI (release)
-        run: cargo build -p macrdp-server --release
+      - name: Test RDP, service, input and GUI
+        run: |
+          cargo test -p macrdp-core -p ironrdp-server -p macrdp-input --lib
+          cargo test --locked --manifest-path macrdp-ui/src-tauri/Cargo.toml --lib
 
-      - name: Build UI + DMG
-        run: cd macrdp-ui && npm run tauri -- build
-        env:
-          TAURI_SIGNING_PRIVATE_KEY: ""
+      - name: Build optimized app and DMG
+        run: npm --prefix macrdp-ui run tauri -- build --ci --bundles app,dmg -- --locked
 
-      - name: Upload DMG
-        uses: actions/upload-artifact@v4
+      - name: Verify DMG and generate checksum
+        run: bash scripts/verify-release-dmg.sh "$RUNNER_TEMP/release"
+
+      - uses: actions/upload-artifact@v7
         with:
-          name: macrdp-${{ matrix.arch }}
-          path: macrdp-ui/src-tauri/target/release/bundle/dmg/*.dmg
-
-      - name: Upload CLI binary
-        uses: actions/upload-artifact@v4
-        with:
-          name: macrdp-server-${{ matrix.arch }}
-          path: target/release/macrdp-server
+          name: macrdp-arm64
+          path: ${{ runner.temp }}/release/
+          if-no-files-found: error
+          compression-level: 0
 
   release:
     needs: build-macos
     runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/')
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
 
     steps:
-      - name: Download artifacts
-        uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
-          path: artifacts
+          name: macrdp-arm64
+          path: release
 
-      - name: Create Release
+      - name: Verify downloaded DMG
+        working-directory: release
+        run: sha256sum --check SHA256SUMS
+
+      - name: Create draft release
         uses: softprops/action-gh-release@v2
         with:
           draft: true
           generate_release_notes: true
+          fail_on_unmatched_files: true
           files: |
-            artifacts/macrdp-aarch64/*.dmg
-            artifacts/macrdp-x86_64/*.dmg
-            artifacts/macrdp-server-aarch64/macrdp-server
-            artifacts/macrdp-server-x86_64/macrdp-server
+            release/*-arm64.dmg
+            release/SHA256SUMS
