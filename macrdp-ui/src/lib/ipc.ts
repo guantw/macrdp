@@ -13,7 +13,12 @@ import type {
   PrivacyScreenState,
 } from "./types";
 
-export type AboutLink = "repository" | "license";
+export type UpdateResult =
+  | { status: "unpublished" }
+  | { status: "current" }
+  | { status: "available"; version: string };
+
+export type AboutLink = "repository" | "license" | "download";
 
 export const api = {
   startServer: () => invoke<ServerStatus>("start_server"),
@@ -36,6 +41,7 @@ export const api = {
     invoke<ConnectionHistory[]>("get_connection_history", { limit, offset }),
   getTrafficStats: (days: number) =>
     invoke<TrafficStats[]>("get_traffic_stats", { days }),
+  checkForUpdates: () => invoke<UpdateResult>("check_for_updates"),
   openAboutLink: (link: AboutLink) => invoke<void>("open_about_link", { link }),
   showMainWindow: () => invoke<void>("show_main_window"),
   openSystemPreferences: (pane: keyof PermissionStatus) =>

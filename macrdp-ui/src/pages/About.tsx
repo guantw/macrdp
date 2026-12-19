@@ -1,16 +1,26 @@
 import { useEffect, useState } from "react";
 import { getVersion } from "@tauri-apps/api/app";
-import { api, type AboutLink } from "../lib/ipc";
+import { ArrowUpRight, LoaderCircle } from "lucide-react";
+import { Button } from "../components/ui/button";
+import { api, type AboutLink, type UpdateResult } from "../lib/ipc";
 
 const appIcon = new URL("../../src-tauri/icons/128x128.png", import.meta.url).href;
+type UpdateState = UpdateResult | { status: "idle" | "checking" | "error" };
 
 function About() {
   const [version, setVersion] = useState<string | null>();
+  const [update, setUpdate] = useState<UpdateState>({ status: "idle" });
   const [linkFailed, setLinkFailed] = useState(false);
 
   useEffect(() => {
     getVersion().then(setVersion).catch(() => setVersion(null));
   }, []);
+
+  const checkForUpdates = () => {
+    setLinkFailed(false);
+    setUpdate({ status: "checking" });
+    api.checkForUpdates().then(setUpdate).catch(() => setUpdate({ status: "error" }));
+  };
 
   const openLink = (link: AboutLink) => {
     setLinkFailed(false);
@@ -24,6 +34,30 @@ function About() {
         <h1 className="text-lg font-semibold text-text">MacRDP</h1>
         <div className="mt-0.5 text-xs text-text-muted">
           {version === null ? "无法读取版本" : `版本 ${version ?? "…"}`}
+        </div>
+
+        <div className="mt-4 flex items-center justify-center gap-2">
+          {update.status === "available" ? (
+            <Button size="sm" onClick={() => openLink("download")}>
+              前往下载 v{update.version}
+              <ArrowUpRight />
+            </Button>
+          ) : (
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={checkForUpdates}
+              disabled={update.status === "checking"}
+            >
+              {update.status === "checking" && <LoaderCircle className="animate-spin" />}
+              {update.status === "checking" ? "检查中…" : "检查更新"}
+            </Button>
+          )}
+          <span role="status" className="text-xs text-text-muted">
+            {update.status === "unpublished" && "暂无正式版本"}
+            {update.status === "current" && "已是最新版本"}
+            {update.status === "error" && "检查失败，请重试"}
+          </span>
         </div>
 
         <div className="my-4 border-t border-border" />

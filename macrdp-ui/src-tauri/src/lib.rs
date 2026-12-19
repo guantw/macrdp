@@ -139,6 +139,7 @@ pub fn run() {
             commands::get_logs,
             commands::get_connection_history,
             commands::get_traffic_stats,
+            about::check_for_updates,
             about::open_about_link,
             commands::show_main_window,
             commands::open_system_preferences,
