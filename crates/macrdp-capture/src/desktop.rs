@@ -35,7 +35,13 @@ pub struct DisplayInfo {
 
 /// Read desktop topology without changing display modes or asking for capture access.
 pub fn list_displays() -> Result<Vec<DisplayInfo>> {
-    describe_displays(CGDisplay::active_displays().map_err(|e| anyhow::anyhow!("List displays: {e:?}"))?)
+    active_displays()?.context("No active displays")
+}
+
+fn active_displays() -> Result<Option<Vec<DisplayInfo>>> {
+    let ids = CGDisplay::active_displays().map_err(|e| anyhow::anyhow!("List displays: {e:?}"))?;
+    let displays = describe_displays(ids)?;
+    Ok((!displays.is_empty()).then_some(displays))
 }
 
 /// Connected desktop geometry is available while displays sleep, before capture begins.
@@ -50,7 +56,9 @@ pub fn list_connected_displays() -> Result<Vec<DisplayInfo>> {
     let result = unsafe { CGGetOnlineDisplayList(count, ids.as_mut_ptr(), &mut count) };
     anyhow::ensure!(result == 0, "List connected displays: {result}");
     ids.truncate(count as usize);
-    describe_displays(ids)
+    let displays = describe_displays(ids)?;
+    anyhow::ensure!(!displays.is_empty(), "No connected displays");
+    Ok(displays)
 }
 
 fn describe_displays(ids: Vec<u32>) -> Result<Vec<DisplayInfo>> {
@@ -79,7 +87,6 @@ fn describe_displays(ids: Vec<u32>) -> Result<Vec<DisplayInfo>> {
         });
     }
     displays.sort_by(|a, b| b.primary.cmp(&a.primary).then_with(|| a.x.total_cmp(&b.x)).then_with(|| a.y.total_cmp(&b.y)));
-    anyhow::ensure!(!displays.is_empty(), "No active displays");
     Ok(displays)
 }
 
@@ -191,13 +198,23 @@ impl DesktopCapturer {
             Ok(Vec::new())
         }).await.context("Privacy windows are not available for capture exclusion")??;
 
-        let layout = DesktopLayout::new(list_displays()?, target, config.width, config.height)?;
+        // CoreGraphics can still report no active screen during the same wake-up
+        // interval in which ScreenCaptureKit reports no shareable display.
+        let wake_timeout = std::time::Duration::from_secs(5);
+        let start = tokio::time::Instant::now();
+        let displays = if wait_for_wake {
+            crate::wait_for_display(|| std::future::ready(active_displays()), wake_timeout).await?
+        } else {
+            list_displays()?
+        };
+        let layout = DesktopLayout::new(displays, target, config.width, config.height)?;
         let mut streams = Vec::new();
         let mut audio_tx = audio_tx;
         for area in &layout.areas {
             let id = area.display.id;
             let display = if wait_for_wake {
-                crate::wait_for_display(|| crate::query_display(Some(id)), std::time::Duration::from_secs(5)).await?
+                let timeout = if streams.is_empty() { wake_timeout.saturating_sub(start.elapsed()) } else { wake_timeout };
+                crate::wait_for_display(|| crate::query_display(Some(id)), timeout).await?
             } else {
                 crate::query_display(Some(id)).await?.context("Selected display is not shareable")?
             };
