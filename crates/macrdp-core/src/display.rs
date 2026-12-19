@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use crate::bitrate_controller::{BitrateController, FrameStats, NetworkQuality, is_private_ip};
+use crate::callbacks::{ConnectionEvent, ConnectionInfo, DisconnectionInfo, ServerEventHandler};
 use crate::cursor::CursorWatcher;
 use crate::config::DisconnectAction;
 use crate::display_power::DisplaySession;
@@ -60,6 +61,8 @@ pub struct MacDisplay {
     stop_requested: Arc<tokio::sync::Notify>,
     disconnect_action: Arc<Mutex<DisconnectAction>>,
     session: Option<DisplaySession>,
+    pub(crate) events: Option<Arc<dyn ServerEventHandler>>,
+    connection: Option<(ConnectionInfo, Instant)>,
     desktop_mirror: Option<crate::desktop_mirror::DesktopMirror>,
     display_target: tokio::sync::watch::Receiver<DisplayTarget>,
     refresh_rect: tokio::sync::watch::Sender<()>,
@@ -109,6 +112,8 @@ impl MacDisplay {
             stop_requested,
             disconnect_action,
             session: None,
+            events: None,
+            connection: None,
             desktop_mirror: None,
             display_target,
             refresh_rect: tokio::sync::watch::Sender::new(()),
@@ -169,6 +174,18 @@ impl RdpServerDisplay for MacDisplay {
     async fn connection_started(&mut self) {
         self.session = Some(DisplaySession::begin(*self.disconnect_action.lock().unwrap()));
         self.privacy_screen.begin();
+        if let Some(events) = &self.events {
+            let info = {
+                let gfx = self.gfx_state.lock().unwrap();
+                ConnectionInfo {
+                    client_ip: gfx.peer_addr.map(|ip| ip.to_string()).unwrap_or_default(),
+                    client_name: gfx.client_name.clone(),
+                    connected_at: chrono::Utc::now().to_rfc3339(),
+                }
+            };
+            self.connection = Some((info.clone(), Instant::now()));
+            events.on_connection(ConnectionEvent::Connected(info));
+        }
     }
 
     async fn set_client_monitor_count(&mut self, count: usize) -> Result<()> {
@@ -185,6 +202,17 @@ impl RdpServerDisplay for MacDisplay {
     }
 
     async fn connection_closed(&mut self) {
+        // Cleanup may be re-entered if stopping the service cancels an in-flight close.
+        if let (Some(events), Some((info, start))) = (&self.events, self.connection.take()) {
+            let bytes_total = self.gfx_state.lock().unwrap().total_bytes_sent;
+            events.on_connection(ConnectionEvent::Disconnected(DisconnectionInfo {
+                client_ip: info.client_ip,
+                client_name: info.client_name,
+                connected_at: info.connected_at,
+                duration_secs: start.elapsed().as_secs(),
+                bytes_total,
+            }));
+        }
         self.privacy_screen.close().await;
         if let Some(mirror) = self.desktop_mirror.take() {
             mirror.stop().await;
@@ -1696,6 +1724,8 @@ mod tests {
             stop_requested: Arc::new(tokio::sync::Notify::new()),
             disconnect_action: Arc::new(Mutex::new(DisconnectAction::None)),
             session: None,
+            events: None,
+            connection: None,
             desktop_mirror: None,
             display_target: tokio::sync::watch::channel(DisplayTarget::Primary).1,
             refresh_rect: tokio::sync::watch::Sender::new(()),

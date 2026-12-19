@@ -76,7 +76,7 @@ pub async fn restart_server(
     if let Ok(next) = &result {
         *guard = Some(Arc::clone(next));
         let metrics = macrdp_core::Metrics::default();
-        *state.metrics.lock().await = metrics.clone();
+        *state.metrics.lock().unwrap() = metrics.clone();
         let _ = app.emit("metrics", &metrics);
         let _ = app.emit_to("main", "server-restarted", ());
     }
@@ -126,11 +126,12 @@ pub async fn stop_server(
 
     // Clear metrics and connections
     {
-        let mut metrics = state.metrics.lock().await;
+        let mut metrics = state.metrics.lock().unwrap();
         *metrics = macrdp_core::Metrics::default();
+        let _ = app.emit("metrics", &*metrics);
     }
     {
-        let mut connections = state.connections.lock().await;
+        let mut connections = state.connections.lock().unwrap();
         connections.clear();
     }
 
@@ -160,7 +161,7 @@ pub async fn get_server_status(
 pub async fn get_metrics(
     state: State<'_, Arc<AppState>>,
 ) -> Result<serde_json::Value, String> {
-    let metrics = state.metrics.lock().await.clone();
+    let metrics = state.metrics.lock().unwrap().clone();
     serde_json::to_value(&metrics).map_err(|e| e.to_string())
 }
 
@@ -168,7 +169,7 @@ pub async fn get_metrics(
 pub async fn get_connections(
     state: State<'_, Arc<AppState>>,
 ) -> Result<serde_json::Value, String> {
-    let connections = state.connections.lock().await.clone();
+    let connections = state.connections.lock().unwrap().clone();
     serde_json::to_value(&connections).map_err(|e| e.to_string())
 }
 

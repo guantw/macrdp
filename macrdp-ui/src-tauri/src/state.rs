@@ -27,8 +27,8 @@ pub type SharedServerHandle = Arc<Mutex<Option<Arc<ServerHandle>>>>;
 /// Application-wide shared state.
 pub struct AppState {
     pub status: std::sync::Mutex<ServerStatus>,
-    pub metrics: Mutex<Metrics>,
-    pub connections: Mutex<Vec<Connection>>,
+    pub metrics: std::sync::Mutex<Metrics>,
+    pub connections: std::sync::Mutex<Vec<Connection>>,
     pub logs: Mutex<VecDeque<LogEntry>>,
     pub server_handle: SharedServerHandle,
     pub ui_config: Mutex<UiConfig>,
@@ -38,8 +38,8 @@ impl AppState {
     pub fn new(ui_config: UiConfig) -> Self {
         Self {
             status: std::sync::Mutex::new(ServerStatus::default()),
-            metrics: Mutex::new(Metrics::default()),
-            connections: Mutex::new(Vec::new()),
+            metrics: std::sync::Mutex::new(Metrics::default()),
+            connections: std::sync::Mutex::new(Vec::new()),
             logs: Mutex::new(VecDeque::new()),
             server_handle: Arc::new(Mutex::new(None)),
             ui_config: Mutex::new(ui_config),

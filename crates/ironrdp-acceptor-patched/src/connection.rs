@@ -36,6 +36,7 @@ pub struct Acceptor {
     pub(crate) creds: Option<Credentials>,
     reactivation: bool,
     client_monitor_count: usize,
+    client_name: String,
 }
 
 #[derive(Debug)]
@@ -48,6 +49,7 @@ pub struct AcceptorResult {
     pub reactivation: bool,
     /// Displays selected for this RDP session. Legacy single-screen clients omit CS_MONITOR.
     pub client_monitor_count: usize,
+    pub client_name: String,
 }
 
 impl Acceptor {
@@ -69,6 +71,7 @@ impl Acceptor {
             creds,
             reactivation: false,
             client_monitor_count: 1,
+            client_name: String::new(),
         }
     }
 
@@ -111,6 +114,7 @@ impl Acceptor {
             creds: consumed.creds,
             reactivation: true,
             client_monitor_count: consumed.client_monitor_count,
+            client_name: consumed.client_name,
         })
     }
 
@@ -165,6 +169,7 @@ impl Acceptor {
                 io_channel_id: self.io_channel_id,
                 reactivation: self.reactivation,
                 client_monitor_count: self.client_monitor_count,
+                client_name: self.client_name.clone(),
             }),
             previous_state => {
                 self.state = previous_state;
@@ -394,6 +399,7 @@ impl Sequence for Acceptor {
                 debug!(message = ?settings_initial, "Received");
 
                 let gcc_blocks = settings_initial.conference_create_request.into_gcc_blocks();
+                self.client_name = gcc_blocks.core.client_name;
                 self.client_monitor_count = gcc_blocks.monitor.as_ref().map_or(1, |data| data.monitors.len());
                 let early_capability = gcc_blocks.core.optional_data.early_capability_flags;
 

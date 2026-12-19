@@ -2,7 +2,7 @@
 //!
 //! The ServerEventHandler callbacks are called from sync context (server/metrics thread).
 //! Status transitions are applied synchronously so a queued "starting" update cannot
-//! overwrite a completed start. Other state uses tokio::spawn for async locks.
+//! overwrite a completed start. Disconnects must be recorded before the server runtime exits.
 
 use std::sync::Arc;
 
@@ -47,55 +47,58 @@ impl ServerEventHandler for TauriEventBridge {
     }
 
     fn on_metrics(&self, metrics: Metrics) {
-        let app = self.app.clone();
-        tokio::spawn(async move {
-            if let Some(state) = app.try_state::<Arc<AppState>>() {
-                *state.metrics.lock().await = metrics.clone();
-                // A static desktop can have zero bitrate while still connected.
-                let connected = metrics.timestamp != 0 && !state.connections.lock().await.is_empty();
-                let status = if connected { "connected" } else { "running" };
-                crate::tray::update_tray_status(&app, status, &metrics);
+        let Some(state) = self.app.try_state::<Arc<AppState>>() else { return };
+        *state.metrics.lock().unwrap() = metrics.clone();
+        let connected = {
+            let mut connections = state.connections.lock().unwrap();
+            if let Some(current) = connections.last_mut() {
+                current.bytes_total = metrics.bytes_sent;
+                true
+            } else {
+                false
             }
-            let _ = app.emit("metrics", &metrics);
-        });
+        };
+        let status = if connected { "connected" } else { "running" };
+        crate::tray::update_tray_status(&self.app, status, &metrics);
+        let _ = self.app.emit("metrics", &metrics);
     }
 
     fn on_connection(&self, event: ConnectionEvent) {
-        let app = self.app.clone();
-        let event_clone = event.clone();
-        tokio::spawn(async move {
-            if let Some(state) = app.try_state::<Arc<AppState>>() {
-                match &event_clone {
-                    ConnectionEvent::Connected(info) => {
-                        let conn = Connection {
-                            client_ip: info.client_ip.clone(),
-                            client_name: info.client_name.clone(),
-                            connected_at: info.connected_at.clone(),
-                            bytes_total: 0,
-                        };
-                        let mut guard = state.connections.lock().await;
-                        guard.push(conn);
-                    }
-                    ConnectionEvent::Disconnected(info) => {
-                        {
-                            let mut guard = state.connections.lock().await;
-                            guard.retain(|c| c.client_ip != info.client_ip);
-                        }
-                        // Record to database
-                        if let Some(db) = app.try_state::<Arc<Database>>() {
-                            let _ = db.record_disconnection(
-                                &info.client_ip,
-                                Some(&info.client_name),
-                                info.bytes_total,
-                            );
-                        }
-                    }
+        let Some(state) = self.app.try_state::<Arc<AppState>>() else { return };
+        let connections = {
+            let mut active = state.connections.lock().unwrap();
+            match &event {
+                ConnectionEvent::Connected(info) => active.push(Connection {
+                    client_ip: info.client_ip.clone(),
+                    client_name: info.client_name.clone(),
+                    connected_at: info.connected_at.clone(),
+                    bytes_total: 0,
+                }),
+                ConnectionEvent::Disconnected(info) => {
+                    active.retain(|c| c.connected_at != info.connected_at || c.client_ip != info.client_ip);
                 }
-                let connections = state.connections.lock().await.clone();
-                let _ = app.emit("connections", &connections);
             }
-            let _ = app.emit("connection-event", &event_clone);
-        });
+            active.clone()
+        };
+        let _ = self.app.emit("connections", &connections);
+        if let ConnectionEvent::Disconnected(info) = &event {
+            if connections.is_empty() {
+                crate::tray::update_tray_status(&self.app, "running", &Metrics::default());
+            }
+            if let Some(db) = self.app.try_state::<Arc<Database>>() {
+                if let Err(error) = db.record_disconnection_full(
+                    &info.client_ip,
+                    &info.client_name,
+                    &info.connected_at,
+                    &chrono::Utc::now().to_rfc3339(),
+                    info.duration_secs,
+                    info.bytes_total,
+                ) {
+                    tracing::error!(%error, "Failed to save connection history");
+                }
+            }
+        }
+        let _ = self.app.emit("connection-event", &event);
     }
 
     fn on_log(&self, entry: LogEntry) {

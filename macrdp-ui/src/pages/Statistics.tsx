@@ -52,10 +52,10 @@ function Statistics() {
   );
 
   const avgSessionDuration = useMemo(() => {
-    if (history.length === 0) return null;
-    const total = history.reduce((sum, c) => sum + c.duration_secs, 0);
-    return Math.round(total / history.length);
-  }, [history]);
+    if (totalConnections === 0) return null;
+    const total = trafficStats.reduce((sum, day) => sum + day.duration_secs, 0);
+    return Math.round(total / totalConnections);
+  }, [trafficStats, totalConnections]);
 
   const chartData = useMemo(
     () =>

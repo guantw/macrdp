@@ -8,12 +8,14 @@ const POLL_INTERVAL = 5000; // 5s fallback polling
 export function useConnections() {
   const [connections, setConnections] = useState<Connection[]>([]);
   const mountedRef = useRef(true);
+  const version = useRef(0);
 
   const fetch = useCallback(() => {
+    const request = ++version.current;
     api
       .getConnections()
       .then((c) => {
-        if (mountedRef.current) setConnections(c);
+        if (mountedRef.current && request === version.current) setConnections(c);
       })
       .catch(console.error);
   }, []);
@@ -26,6 +28,7 @@ export function useConnections() {
 
     // Event-driven updates (primary)
     const unlisten = listen<Connection[]>("connections", (event) => {
+      version.current += 1;
       if (mountedRef.current) setConnections(event.payload);
     });
 

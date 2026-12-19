@@ -68,6 +68,7 @@ pub struct ConnectionInfo {
 /// Disconnection info
 #[derive(Debug, Clone, Serialize)]
 pub struct DisconnectionInfo {
+    pub connected_at: String,
     pub client_ip: String,
     pub client_name: String,
     pub duration_secs: u64,

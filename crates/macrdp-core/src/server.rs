@@ -648,6 +648,7 @@ fn run_server_thread(args: ServerThreadArgs) -> bool {
             Arc::clone(&args.display_state),
         );
 
+        display.events = Some(Arc::clone(&args.handler));
         display.privacy_screen = Arc::clone(&args.privacy_screen);
 
         // Build RDP server (this is the !Send type)

@@ -1013,6 +1013,7 @@ impl RdpServer {
 
         if !result.reactivation {
             let mut display = self.display.lock().await;
+            self.gfx_state.lock().unwrap().client_name = result.client_name.clone();
             display.connection_started().await;
             display.set_client_monitor_count(result.client_monitor_count).await?;
         }

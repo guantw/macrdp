@@ -561,6 +561,7 @@ async fn authenticated_sessions_deliver_frames_and_input_and_survive_failed_reco
                             }
                         }
                     }
+                    assert_eq!(gfx_state.lock().unwrap().client_name, "connection-test");
                     use ironrdp_pdu::input::{mouse::PointerFlags, MousePdu};
                     let click = FastPathInput::single(FastPathInputEvent::MouseEvent(MousePdu {
                         flags: PointerFlags::LEFT_BUTTON | PointerFlags::DOWN,

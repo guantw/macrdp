@@ -268,6 +268,7 @@ pub struct GfxState {
     pub start_time: Option<std::time::Instant>,
     /// Client peer IP address (set after TCP connection is established)
     pub peer_addr: Option<std::net::IpAddr>,
+    pub client_name: String,
     /// Client sent Suppress Output PDU without a rect (window minimized): stop encoding
     /// display updates until it allows them again (MS-RDPBCGR 2.2.11.3.1).
     pub output_suppressed: bool,
@@ -330,6 +331,7 @@ impl GfxState {
             fps_sample_at: std::time::Instant::now(),
             start_time: None,
             peer_addr: None,
+            client_name: String::new(),
             output_suppressed: false,
             bitrate_samples: Vec::new(),
             bitrate_max: 0.0,

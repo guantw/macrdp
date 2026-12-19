@@ -53,6 +53,7 @@ export interface TrafficStats {
   date: string;
   bytes_sent: number;
   connection_count: number;
+  duration_secs: number;
 }
 
 export interface UiConfig {

@@ -38,47 +38,7 @@ impl Database {
         })
     }
 
-    /// Record a client disconnection event.
-    ///
-    /// Inserts a row into `connections` and upserts `traffic_daily` for today.
-    pub fn record_disconnection(
-        &self,
-        client_ip: &str,
-        client_name: Option<&str>,
-        bytes_total: u64,
-    ) -> Result<(), String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-
-        let now = chrono::Utc::now();
-        let disconnected_at = now.to_rfc3339();
-        // We don't have the exact connected_at time from the IPC message,
-        // so use disconnected_at as a reasonable fallback.
-        let connected_at = &disconnected_at;
-        let client_name = client_name.unwrap_or("");
-        let today = now.format("%Y-%m-%d").to_string();
-
-        conn.execute(
-            "INSERT INTO connections (client_ip, client_name, connected_at, disconnected_at, duration_secs, bytes_total)
-             VALUES (?1, ?2, ?3, ?4, 0, ?5)",
-            rusqlite::params![client_ip, client_name, connected_at, disconnected_at, bytes_total as i64],
-        )
-        .map_err(|e| format!("Failed to insert connection: {}", e))?;
-
-        conn.execute(
-            "INSERT INTO traffic_daily (date, bytes_sent, connection_count)
-             VALUES (?1, ?2, 1)
-             ON CONFLICT(date) DO UPDATE SET
-                 bytes_sent = bytes_sent + excluded.bytes_sent,
-                 connection_count = connection_count + 1",
-            rusqlite::params![today, bytes_total as i64],
-        )
-        .map_err(|e| format!("Failed to upsert traffic_daily: {}", e))?;
-
-        Ok(())
-    }
-
-    /// Record a disconnection with full details (connected_at, duration, etc.).
-    #[allow(dead_code)]
+    /// Record the completed session and update daily traffic.
     pub fn record_disconnection_full(
         &self,
         client_ip: &str,
@@ -88,28 +48,26 @@ impl Database {
         duration_secs: u64,
         bytes_total: u64,
     ) -> Result<(), String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-
-        let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
-
-        conn.execute(
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let transaction = conn.transaction().map_err(|e| e.to_string())?;
+        transaction.execute(
             "INSERT INTO connections (client_ip, client_name, connected_at, disconnected_at, duration_secs, bytes_total)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             rusqlite::params![client_ip, client_name, connected_at, disconnected_at, duration_secs as i64, bytes_total as i64],
         )
         .map_err(|e| format!("Failed to insert connection: {}", e))?;
 
-        conn.execute(
+        transaction.execute(
             "INSERT INTO traffic_daily (date, bytes_sent, connection_count)
-             VALUES (?1, ?2, 1)
+             VALUES (date(?1), ?2, 1)
              ON CONFLICT(date) DO UPDATE SET
                  bytes_sent = bytes_sent + excluded.bytes_sent,
                  connection_count = connection_count + 1",
-            rusqlite::params![today, bytes_total as i64],
+            rusqlite::params![disconnected_at, bytes_total as i64],
         )
         .map_err(|e| format!("Failed to upsert traffic_daily: {}", e))?;
 
-        Ok(())
+        transaction.commit().map_err(|e| e.to_string())
     }
 
     /// Retrieve connection history with pagination.
@@ -160,20 +118,28 @@ impl Database {
 
         let mut stmt = conn
             .prepare(
-                "SELECT date, bytes_sent, connection_count
-                 FROM traffic_daily
-                 WHERE date >= date('now', ?1)
-                 ORDER BY date DESC",
+                "SELECT d.date, d.bytes_sent, d.connection_count, COALESCE(s.duration_secs, 0)
+                 FROM traffic_daily AS d
+                 LEFT JOIN (
+                     SELECT date(disconnected_at) AS day, SUM(duration_secs) AS duration_secs
+                     FROM connections
+                     WHERE disconnected_at >= date('now', ?1)
+                     GROUP BY day
+                 ) AS s ON s.day = d.date
+                 WHERE d.date >= date('now', ?1)
+                 ORDER BY d.date DESC",
             )
             .map_err(|e| format!("Failed to prepare query: {}", e))?;
 
-        let days_param = format!("-{} days", days);
+        // Today is included in the selected range.
+        let days_param = format!("-{} days", days.saturating_sub(1));
         let rows = stmt
             .query_map(rusqlite::params![days_param], |row| {
                 Ok(serde_json::json!({
                     "date": row.get::<_, String>(0)?,
                     "bytes_sent": row.get::<_, i64>(1)?,
                     "connection_count": row.get::<_, i64>(2)?,
+                    "duration_secs": row.get::<_, i64>(3)?,
                 }))
             })
             .map_err(|e| format!("Failed to query traffic stats: {}", e))?;
@@ -192,5 +158,28 @@ impl Database {
         _limit: usize,
     ) -> Result<Vec<serde_json::Value>, String> {
         Ok(vec![])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn traffic_window_includes_today_and_all_history_pages() {
+        let db = Database::new(Path::new(":memory:")).unwrap();
+        let now = chrono::Utc::now();
+        for (days_ago, duration) in [(7, 100), (0, 10), (0, 30)] {
+            let end = now - chrono::Duration::days(days_ago);
+            let start = end - chrono::Duration::seconds(duration);
+            db.record_disconnection_full(
+                "127.0.0.1", "client", &start.to_rfc3339(), &end.to_rfc3339(), duration as u64, 100,
+            ).unwrap();
+        }
+        let stats = db.get_traffic_stats(7).unwrap();
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0]["connection_count"], 2);
+        assert_eq!(stats[0]["duration_secs"], 40);
+        assert_eq!(stats[0]["bytes_sent"], 200);
     }
 }
