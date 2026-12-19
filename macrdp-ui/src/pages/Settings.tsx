@@ -1,4 +1,5 @@
 import { useState, useEffect } from "react";
+import { listen } from "@tauri-apps/api/event";
 import { AlertTriangle, X } from "lucide-react";
 import { api } from "../lib/ipc";
 import type { UiConfig } from "../lib/types";
@@ -78,6 +79,11 @@ function Settings() {
 
   useEffect(() => {
     api.getConfig().then(setConfig).catch((err) => setError(`读取设置失败：${err}`));
+  }, []);
+
+  useEffect(() => {
+    const unlisten = listen("server-restarted", () => setRestartRequired(false));
+    return () => { unlisten.then((fn) => fn()).catch(console.error); };
   }, []);
 
   useEffect(() => {

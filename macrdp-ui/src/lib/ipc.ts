@@ -15,6 +15,7 @@ import type {
 
 export const api = {
   startServer: () => invoke<ServerStatus>("start_server"),
+  restartServer: () => invoke<ServerStatus>("restart_server"),
   stopServer: () => invoke<ServerStatus>("stop_server"),
   getServerStatus: () => invoke<ServerStatus>("get_server_status"),
   getMetrics: () => invoke<Metrics>("get_metrics"),

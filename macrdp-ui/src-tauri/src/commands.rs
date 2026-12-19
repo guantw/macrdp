@@ -59,6 +59,36 @@ pub async fn start_server(app: tauri::AppHandle) -> Result<ServerStatus, String>
 }
 
 #[tauri::command]
+pub async fn restart_server(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<ServerStatus, String> {
+    // Keep the entire handoff inside one command. Losing the remote session
+    // must never leave a second start command for the client to issue.
+    let mut guard = state.server_handle.lock().await;
+    let old = guard.as_ref().filter(|handle| handle.status().running)
+        .ok_or("RDP 服务未运行")?;
+    let config = state.ui_config.lock().await.to_server_config();
+    let restarting = ServerStatus { state: "restarting".into(), ..old.status() };
+    *state.status.lock().unwrap() = restarting.clone();
+    let _ = app.emit("server-status", &restarting);
+
+    let result = old.restart(config, TauriEventBridge::new(app.clone())).await;
+    if let Ok(next) = &result {
+        *guard = Some(Arc::clone(next));
+        let metrics = macrdp_core::Metrics::default();
+        *state.metrics.lock().await = metrics.clone();
+        let _ = app.emit("metrics", &metrics);
+        let _ = app.emit_to("main", "server-restarted", ());
+    }
+    // On preparation failure the original listener and client are still live.
+    let status = guard.as_ref().unwrap().status();
+    *state.status.lock().unwrap() = status.clone();
+    let _ = app.emit("server-status", &status);
+    result.map(|_| status).map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
 pub async fn stop_server(
     app: tauri::AppHandle,
     state: State<'_, Arc<AppState>>,
@@ -206,6 +236,7 @@ pub async fn set_config(
 ) -> Result<SetConfigResponse, String> {
     tracing::info!("set_config: key={key}, value={value}");
 
+    let mut guard = state.server_handle.lock().await;
     let restart_required = {
         let mut config = state.ui_config.lock().await;
         let mut updated = config.clone();
@@ -217,7 +248,6 @@ pub async fn set_config(
 
     // Hot-update: push changes to running server
     {
-        let guard = state.server_handle.lock().await;
         if let Some(handle) = guard.as_ref() {
             let config = state.ui_config.lock().await;
             match key.as_str() {
@@ -245,8 +275,7 @@ pub async fn set_config(
 
     // Seamless port migration: start new port first, then stop old
     if key == "port" {
-        let old_handle = state.server_handle.lock().await.clone();
-        if old_handle.is_some() {
+        if guard.is_some() {
             tracing::info!("Port changed, starting new listener before releasing old");
             let config = state.ui_config.lock().await.to_server_config();
             let bridge = TauriEventBridge::new(app.clone());
@@ -254,10 +283,7 @@ pub async fn set_config(
                 Ok(new_handle) => {
                     let new_port = new_handle.port();
                     // Swap: store new handle, then stop old
-                    let old = {
-                        let mut guard = state.server_handle.lock().await;
-                        guard.replace(new_handle)
-                    };
+                    let old = guard.replace(new_handle);
                     if let Some(old) = old {
                         let old_port = old.port();
                         let _ = old.stop().await;

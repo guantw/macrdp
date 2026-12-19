@@ -4,7 +4,12 @@ import { api } from "../lib/ipc";
 import type { ServerStatus } from "../lib/types";
 
 const POLL_INTERVAL = 5000; // 5s fallback polling
-type PendingAction = "starting" | "stopping";
+const commands = {
+  starting: api.startServer,
+  stopping: api.stopServer,
+  restarting: api.restartServer,
+};
+type PendingAction = keyof typeof commands;
 
 export function useServerStatus() {
   const [status, setStatus] = useState<ServerStatus>({
@@ -53,7 +58,7 @@ export function useServerStatus() {
   }, [fetch]);
 
   const runAction = useCallback(async (action: PendingAction) => {
-    if (pendingActionRef.current || status.state === "starting" || status.state === "stopping") {
+    if (pendingActionRef.current || status.state in commands) {
       return;
     }
 
@@ -61,7 +66,7 @@ export function useServerStatus() {
     statusVersionRef.current += 1;
     setPendingAction(action);
     try {
-      const next = await (action === "starting" ? api.startServer() : api.stopServer());
+      const next = await commands[action]();
       statusVersionRef.current += 1;
       if (mountedRef.current) setStatus(next);
     } catch (error) {
@@ -74,12 +79,14 @@ export function useServerStatus() {
   }, [fetch, status.state]);
 
   const startServer = useCallback(() => runAction("starting"), [runAction]);
+  const restartServer = useCallback(() => runAction("restarting"), [runAction]);
   const stopServer = useCallback(() => runAction("stopping"), [runAction]);
 
   return {
     // Keep the clicked operation visible until its command has completed.
     status: pendingAction ? { ...status, state: pendingAction } : status,
     startServer,
+    restartServer,
     stopServer,
   };
 }

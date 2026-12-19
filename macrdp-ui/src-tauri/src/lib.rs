@@ -123,6 +123,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::start_server,
+            commands::restart_server,
             commands::stop_server,
             commands::get_server_status,
             commands::get_metrics,

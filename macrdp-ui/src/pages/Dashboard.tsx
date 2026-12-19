@@ -13,7 +13,7 @@ import EmptyState from "../components/EmptyState";
 import type { UiConfig } from "../lib/types";
 
 function Dashboard() {
-  const { status, startServer, stopServer } = useServerStatus();
+  const { status, startServer, stopServer, restartServer } = useServerStatus();
   const { metrics, stale } = useMetrics();
   const connections = useConnections();
   const [config, setConfig] = useState<UiConfig | null>(null);
@@ -59,6 +59,8 @@ function Dashboard() {
         port={port}
         uptimeSeconds={status.uptime_secs}
         onStart={handleStart}
+        onRestart={restartServer}
+        temporaryPassword={config?.password === ""}
         onStop={handleStop}
       />
 

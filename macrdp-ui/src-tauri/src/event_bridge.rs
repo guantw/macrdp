@@ -36,7 +36,12 @@ impl ServerEventHandler for TauriEventBridge {
 
     fn on_status_change(&self, status: ServerStatus) {
         if let Some(state) = self.app.try_state::<Arc<AppState>>() {
-            *state.status.lock().unwrap() = status.clone();
+            let mut current = state.status.lock().unwrap();
+            // The restart command publishes the final status after handoff.
+            if current.state == "restarting" {
+                return;
+            }
+            *current = status.clone();
         }
         let _ = self.app.emit("server-status", &status);
     }

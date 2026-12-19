@@ -1,5 +1,6 @@
 import { Play, Square, Loader2 } from "lucide-react";
 import type { ServerStatus } from "../lib/types";
+import { RestartServerButton } from "./RestartServerButton";
 
 interface StatusBarProps {
   state: ServerStatus["state"];
@@ -7,6 +8,8 @@ interface StatusBarProps {
   uptimeSeconds?: number;
   errorMessage?: string;
   onStart: () => void;
+  onRestart: () => Promise<void>;
+  temporaryPassword: boolean;
   onStop: () => void;
 }
 
@@ -32,6 +35,11 @@ const statusConfig: Record<
     glowColor: "0 0 6px var(--color-yellow)",
     label: "启动中...",
   },
+  restarting: {
+    dotClass: "bg-yellow",
+    glowColor: "0 0 6px var(--color-yellow)",
+    label: "重启中...",
+  },
   stopping: {
     dotClass: "bg-yellow",
     glowColor: "0 0 6px var(--color-yellow)",
@@ -55,12 +63,14 @@ function StatusBar({
   uptimeSeconds,
   errorMessage,
   onStart,
+  onRestart,
+  temporaryPassword,
   onStop,
 }: StatusBarProps) {
   const config = statusConfig[state];
   const isError = state === "error";
-  const isLoading = state === "starting" || state === "stopping";
-  const showStop = state === "running" || state === "stopping";
+  const isLoading = state === "starting" || state === "stopping" || state === "restarting";
+  const showStop = state === "running" || state === "stopping" || state === "restarting";
 
   const wrapperClass = isError
     ? "flex items-center h-9 bg-red/10 border border-red/20 rounded-[8px] px-3"
@@ -90,19 +100,22 @@ function StatusBar({
         )}
       </div>
 
-      <div className="shrink-0 ml-2">
+      <div className="ml-2 flex shrink-0 items-center gap-2">
+        {showStop && (
+          <RestartServerButton state={state} temporaryPassword={temporaryPassword} onRestart={onRestart} />
+        )}
         {showStop ? (
           <button
             onClick={onStop}
             disabled={isLoading}
             className="inline-flex items-center gap-1.5 rounded-md bg-red/10 px-2.5 py-1 text-xs font-medium text-red hover:bg-red/20 transition-colors disabled:bg-border disabled:text-text-muted disabled:cursor-not-allowed"
           >
-            {isLoading ? (
+            {state === "stopping" ? (
               <Loader2 className="h-3 w-3 animate-spin" />
             ) : (
               <Square className="h-3 w-3" />
             )}
-            {isLoading ? "停止中..." : "停止"}
+            {state === "stopping" ? "停止中..." : "停止"}
           </button>
         ) : (
           <button

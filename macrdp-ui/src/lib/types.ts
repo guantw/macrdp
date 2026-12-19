@@ -1,6 +1,6 @@
 export interface ServerStatus {
   running: boolean;
-  state: "stopped" | "running" | "starting" | "stopping" | "error";
+  state: "stopped" | "running" | "starting" | "stopping" | "restarting" | "error";
   uptime_secs: number;
   pid: number | null;
 }

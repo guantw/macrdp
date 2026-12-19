@@ -52,15 +52,16 @@ pub(crate) fn resolve_resolution_with_pixels(
 }
 
 use std::net::{SocketAddr, TcpListener};
+use std::os::fd::AsFd;
 use std::sync::{
     atomic::{AtomicBool, AtomicU32, Ordering},
-    Arc, Mutex, RwLock,
+    Arc, Mutex, OnceLock, RwLock, Weak,
 };
 use std::time::Instant;
 
 use anyhow::{Context, Result};
 use ironrdp_server::gfx::GfxState;
-use tokio::sync::Notify;
+use tokio::sync::{oneshot, Notify};
 use tokio::task::JoinHandle;
 
 use crate::callbacks::*;
@@ -69,9 +70,14 @@ use crate::perf_stats::SharedPerfStats;
 use crate::permissions;
 use crate::tls;
 
+// Only the server thread owns the live socket. A stopped handle must not keep
+// the port occupied, even when the UI retains it after system Stop Sharing.
+type LiveListener = Arc<OnceLock<Weak<tokio::net::TcpListener>>>;
+
 /// Handle to a running RDP server. Use to query state and stop the server.
 pub struct ServerHandle {
     port: u16,
+    listener: LiveListener,
     started_at: Instant,
     gfx_state: Arc<Mutex<GfxState>>,
     shutdown_notify: Arc<Notify>,
@@ -159,6 +165,15 @@ impl ServerHandle {
         state
     }
 
+    /// Prepare a replacement before disconnecting the active client.
+    pub async fn restart(
+        &self,
+        config: ServerConfig,
+        handler: impl ServerEventHandler,
+    ) -> Result<Arc<Self>> {
+        start_server_inner(config, Arc::new(handler), None, Some(self)).await
+    }
+
     /// Gracefully stop the server.
     pub async fn stop(&self) -> Result<()> {
         // `stopped` is also set by the server thread when it exits on its own, so do not
@@ -201,6 +216,9 @@ impl Drop for ServerHandle {
 struct ServerThreadArgs {
     config: ServerConfig,
     bind_addr: SocketAddr,
+    listener: TcpListener,
+    live_listener: LiveListener,
+    restart_ready: Option<oneshot::Sender<oneshot::Sender<()>>>,
     cert_path: std::path::PathBuf,
     key_path: std::path::PathBuf,
     width: u16,
@@ -223,6 +241,21 @@ struct ServerThreadArgs {
     hot_fps: Arc<AtomicU32>,
 }
 
+/// Keep the actual port, including a previous fallback or OS-assigned port.
+/// Never search for a different port behind the remote user's back.
+fn restart_listener(live: &LiveListener, address: &str) -> Result<TcpListener> {
+    use std::net::ToSocketAddrs;
+
+    let listener = live.get().and_then(Weak::upgrade).context("RDP listener is no longer active")?;
+    let current = listener.local_addr()?;
+    let addresses: Vec<_> = (address, current.port()).to_socket_addrs()?.collect();
+    if addresses.contains(&current) {
+        return Ok(listener.as_fd().try_clone_to_owned()?.into());
+    }
+    TcpListener::bind(addresses.as_slice())
+        .with_context(|| format!("无法在 {address} 绑定端口 {}", current.port()))
+}
+
 /// Try to bind to the given address. If the port is in use, try the next 99 ports.
 /// Returns the successfully bound TcpListener and the actual port.
 fn find_available_port(addr: &str, preferred_port: u16) -> Result<(TcpListener, u16)> {
@@ -239,7 +272,8 @@ fn find_available_port(addr: &str, preferred_port: u16) -> Result<(TcpListener, 
                         "Preferred port in use, using alternative"
                     );
                 }
-                return Ok((listener, port));
+                let actual = listener.local_addr()?.port();
+                return Ok((listener, actual));
             }
             Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
                 tracing::debug!(port, "Port in use, trying next");
@@ -277,7 +311,7 @@ pub async fn start_server_with_perf(
 
     with_startup_status(
         handler.as_ref(),
-        start_server_inner(config, Arc::clone(&handler), perf_stats),
+        start_server_inner(config, Arc::clone(&handler), perf_stats, None),
     )
     .await
 }
@@ -313,6 +347,7 @@ async fn start_server_inner(
     config: ServerConfig,
     handler: Arc<dyn ServerEventHandler>,
     perf_stats: Option<SharedPerfStats>,
+    previous: Option<&ServerHandle>,
 ) -> Result<Arc<ServerHandle>> {
     // Check and request permissions
     let perms = permissions::request_permissions();
@@ -356,12 +391,15 @@ async fn start_server_inner(
     let gfx_state = Arc::new(Mutex::new(GfxState::new(width, height, mode_444)));
     gfx_state.lock().unwrap().max_qp = config.max_qp;
 
-    let (listener, port) = find_available_port("0.0.0.0", config.port)?;
+    let (listener, port) = if let Some(old) = previous {
+        (restart_listener(&old.listener, "0.0.0.0")?, old.port)
+    } else {
+        find_available_port("0.0.0.0", config.port)?
+    };
     let bind_addr = listener.local_addr()?;
-    // Drop listener so the RDP server can rebind the same port.
-    // IronRDP's RdpServer::with_addr() binds its own socket; we cannot pass
-    // a pre-bound TcpListener. The TOCTOU window is microsecond-level.
-    drop(listener);
+    listener.set_nonblocking(true)?;
+    let live_listener = LiveListener::default();
+    let (restart_ready, ready) = oneshot::channel();
     let shutdown_notify = Arc::new(Notify::new());
     let (config_tx, config_rx) = tokio::sync::mpsc::unbounded_channel::<ConfigUpdate>();
     let hot_fps = Arc::new(AtomicU32::new(config.frame_rate));
@@ -378,6 +416,9 @@ async fn start_server_inner(
     let args = ServerThreadArgs {
         config: config.clone(),
         bind_addr,
+        listener,
+        live_listener: Arc::clone(&live_listener),
+        restart_ready: previous.map(|_| restart_ready),
         cert_path,
         key_path,
         width,
@@ -415,6 +456,14 @@ async fn start_server_inner(
             }
         })
         .context("Failed to spawn RDP server thread")?;
+
+    if let Some(old) = previous {
+        // The replacement has initialized TLS, RDP and its event loop, but
+        // cannot accept until the old session has released input and display.
+        let activate = ready.await.context("Replacement RDP server failed to initialize")?;
+        old.stop().await?;
+        activate.send(()).map_err(|_| anyhow::anyhow!("Replacement RDP server exited"))?;
+    }
 
     // Spawn metrics ticker (1 second interval) — all types here are Send
     let metrics_gfx = Arc::clone(&gfx_state);
@@ -470,6 +519,7 @@ async fn start_server_inner(
 
     let handle = Arc::new(ServerHandle {
         port,
+        listener: live_listener,
         started_at: Instant::now(),
         gfx_state,
         shutdown_notify,
@@ -654,6 +704,24 @@ fn run_server_thread(args: ServerThreadArgs) -> bool {
         }));
         tracing::info!("Authentication configured for user: {}", username);
 
+        let listener = match tokio::net::TcpListener::from_std(args.listener) {
+            Ok(listener) => Arc::new(listener),
+            Err(error) => {
+                tracing::error!(%error, "Failed to register RDP listener");
+                args.handler.on_status_change(ServerStatus {
+                    state: "error".into(),
+                    ..ServerStatus::default()
+                });
+                return false;
+            }
+        };
+        let _ = args.live_listener.set(Arc::downgrade(&listener));
+        if let Some(ready) = args.restart_ready {
+            let (activate, wait) = oneshot::channel();
+            if ready.send(activate).is_err() || wait.await.is_err() {
+                return false;
+            }
+        }
         tracing::info!(%args.bind_addr, "RDP server listening");
 
         // Spawn config hot-update listener
@@ -718,7 +786,7 @@ fn run_server_thread(args: ServerThreadArgs) -> bool {
                 tracing::info!("Shutdown signal received, stopping server");
                 true
             }
-            result = server.run() => {
+            result = server.run_with_listener(&listener) => {
                 if let Err(e) = result {
                     tracing::error!("RDP server error: {e}");
                     args.handler.on_status_change(ServerStatus {
@@ -749,6 +817,23 @@ mod tests {
         assert_eq!(resolve_resolution("1", 1920, 1080), logical);
         assert_eq!(resolve_resolution_with_pixels("auto", (2560, 1440), pixels), pixels);
         assert_eq!(resolve_resolution_with_pixels("auto", logical, logical), logical);
+    }
+
+    #[tokio::test]
+    async fn restart_keeps_the_port_and_queued_reconnects() {
+        let old = Arc::new(tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap());
+        let addr = old.local_addr().unwrap();
+        let live = LiveListener::default();
+        live.set(Arc::downgrade(&old)).unwrap();
+        assert!(restart_listener(&live, "invalid address!").is_err());
+        let client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let next = restart_listener(&live, "127.0.0.1").unwrap();
+        drop(old);
+        let next = tokio::net::TcpListener::from_std(next).unwrap();
+        assert_eq!(next.local_addr().unwrap(), addr);
+        let (_, peer) = tokio::time::timeout(std::time::Duration::from_secs(2), next.accept())
+            .await.unwrap().unwrap();
+        assert_eq!(peer, client.local_addr().unwrap());
     }
 
     #[derive(Default)]

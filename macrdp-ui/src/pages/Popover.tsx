@@ -18,24 +18,43 @@ import { api } from "../lib/ipc";
 import { formatBytes, formatDuration } from "../lib/format";
 import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
+import { RestartServerButton } from "../components/RestartServerButton";
 import { DisplaySelector } from "../components/DisplaySelector";
 import { PrivacyScreenControl } from "../components/PrivacyScreenControl";
 
 const statusDotColor: Record<string, string> = {
   running: "bg-green",
   starting: "bg-accent",
+  restarting: "bg-accent",
   stopping: "bg-accent",
   stopped: "bg-muted-foreground",
   error: "bg-destructive",
 };
 
+const transitionLabels: Record<string, string> = {
+  starting: "启动中...",
+  stopping: "停止中...",
+  restarting: "重启中...",
+};
+
 function Popover() {
-  const { status, startServer, stopServer } = useServerStatus();
+  const { status, startServer, stopServer, restartServer } = useServerStatus();
+  const [temporaryPassword, setTemporaryPassword] = useState(false);
   const { metrics, stale } = useMetrics();
   const connections = useConnections();
   const [quitting, setQuitting] = useState(false);
   const [quitError, setQuitError] = useState<string | null>(null);
   const contentRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    // The tray window stays mounted while credentials change in Settings.
+    const refreshPasswordStatus = () => {
+      api.getConfig().then(({ password }) => setTemporaryPassword(password === "")).catch(console.error);
+    };
+    if (document.hasFocus()) refreshPasswordStatus();
+    window.addEventListener("focus", refreshPasswordStatus);
+    return () => window.removeEventListener("focus", refreshPasswordStatus);
+  }, []);
 
   useEffect(() => {
     const content = contentRef.current;
@@ -53,7 +72,7 @@ function Popover() {
   }, []);
 
   const metricsAvailable = metrics && !stale;
-  const transitioning = status.state === "starting" || status.state === "stopping";
+  const transition = transitionLabels[status.state];
   const metricItems = [
     { label: "FPS", value: metricsAvailable ? metrics.fps.toFixed(0) : "--" },
     { label: "Mbps", value: metricsAvailable ? (metrics.bitrate_kbps / 1000).toFixed(1) : "--" },
@@ -104,7 +123,7 @@ function Popover() {
       <div className="flex flex-col p-3.5 gap-3">
         {/* Header row */}
         <div className="flex items-center justify-between">
-          <div className="flex items-center gap-2">
+          <div className="flex min-w-0 items-center gap-2">
             <div
               className={`h-2 w-2 rounded-full ${statusDotColor[status.state] ?? "bg-muted-foreground"}`}
             />
@@ -112,12 +131,20 @@ function Popover() {
               macrdp
             </span>
             {status.state === "running" && status.uptime_secs > 0 && (
-              <span className="text-xs text-muted-foreground">
+              <span className="truncate text-xs text-muted-foreground">
                 {formatDuration(status.uptime_secs)}
               </span>
             )}
           </div>
-          <div className="flex items-center gap-1">
+          <div className="flex shrink-0 items-center gap-1">
+            {(status.state === "running" || status.state === "restarting") && (
+              <RestartServerButton
+                iconOnly
+                state={status.state}
+                temporaryPassword={temporaryPassword}
+                onRestart={restartServer}
+              />
+            )}
             <Button
               variant="ghost"
               size="icon-xs"
@@ -229,12 +256,12 @@ function Popover() {
           <Button
             variant={status.running ? "destructive" : "default"}
             size="sm"
-            disabled={transitioning}
+            disabled={!!transition}
             onClick={handleToggle}
             className="w-full disabled:bg-muted disabled:text-muted-foreground"
           >
-            {transitioning ? (
-              <><Loader2 className="h-3 w-3 animate-spin" /> {status.state === "starting" ? "启动中..." : "停止中..."}</>
+            {transition ? (
+              <><Loader2 className="h-3 w-3 animate-spin" /> {transition}</>
             ) : status.running ? (
               <><Square className="h-3 w-3" /> 停止</>
             ) : (

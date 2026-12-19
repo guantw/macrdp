@@ -484,6 +484,11 @@ impl RdpServer {
 
     pub async fn run(&mut self) -> Result<()> {
         let listener = TcpListener::bind(self.opts.addr).await?;
+        self.run_with_listener(&listener).await
+    }
+
+    /// Serve a pre-bound listener, including a socket inherited on restart.
+    pub async fn run_with_listener(&mut self, listener: &TcpListener) -> Result<()> {
         let local_addr = listener.local_addr()?;
 
         debug!("Listening for connections on {local_addr}");
