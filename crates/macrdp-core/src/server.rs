@@ -219,8 +219,8 @@ struct ServerThreadArgs {
     listener: TcpListener,
     live_listener: LiveListener,
     restart_ready: Option<oneshot::Sender<oneshot::Sender<()>>>,
-    cert_path: std::path::PathBuf,
-    key_path: std::path::PathBuf,
+    tls_acceptor: ironrdp_server::tokio_rustls::TlsAcceptor,
+    public_key: Vec<u8>,
     width: u16,
     height: u16,
     quality: macrdp_encode::Quality,
@@ -354,8 +354,8 @@ async fn start_server_inner(
     tracing::info!(?perms, "Permission status");
 
     // TLS
-    let (cert_path, key_path) =
-        tls::ensure_tls_files(config.cert_path.as_deref(), config.key_path.as_deref())?;
+    let (tls_acceptor, public_key) =
+        tls::server_identity(config.cert_path.as_deref(), config.key_path.as_deref())?;
 
     let layout = macrdp_capture::DesktopLayout::new(
         macrdp_capture::list_connected_displays()?, &config.display_target, 0, 0,
@@ -419,8 +419,8 @@ async fn start_server_inner(
         listener,
         live_listener: Arc::clone(&live_listener),
         restart_ready: previous.map(|_| restart_ready),
-        cert_path,
-        key_path,
+        tls_acceptor,
+        public_key,
         width,
         height,
         quality,
@@ -543,7 +543,7 @@ async fn start_server_inner(
 fn run_server_thread(args: ServerThreadArgs) -> bool {
     use crate::display::MacDisplay;
     use crate::handler::MacInputHandler;
-    use ironrdp_server::{Credentials, RdpServer, TlsIdentityCtx};
+    use ironrdp_server::{Credentials, RdpServer};
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -553,32 +553,6 @@ fn run_server_thread(args: ServerThreadArgs) -> bool {
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async move {
         let mut config_rx = args.config_rx;
-
-        // Load TLS identity (on this thread)
-        let tls_identity = match TlsIdentityCtx::init_from_paths(&args.cert_path, &args.key_path) {
-            Ok(id) => id,
-            Err(e) => {
-                tracing::error!("Failed to load TLS certificate: {e}");
-                args.handler.on_status_change(ServerStatus {
-                    running: false,
-                    state: "error".to_string(),
-                    uptime_secs: 0,
-                });
-                return false;
-            }
-        };
-        let tls_acceptor = match tls_identity.make_acceptor() {
-            Ok(a) => a,
-            Err(e) => {
-                tracing::error!("Failed to create TLS acceptor: {e}");
-                args.handler.on_status_change(ServerStatus {
-                    running: false,
-                    state: "error".to_string(),
-                    uptime_secs: 0,
-                });
-                return false;
-            }
-        };
 
         // Create input handler (clone coord_mapper — shared with display for resize sync)
         let input_handler = MacInputHandler::new(args.coord_mapper.clone())
@@ -655,7 +629,7 @@ fn run_server_thread(args: ServerThreadArgs) -> bool {
         // Build RDP server (this is the !Send type)
         let mut server = RdpServer::builder()
             .with_addr(args.bind_addr)
-            .with_hybrid(tls_acceptor, tls_identity.pub_key)
+            .with_hybrid(args.tls_acceptor, args.public_key)
             .with_input_handler(input_handler)
             .with_display_handler(display)
             .with_sound_factory(sound_factory)
