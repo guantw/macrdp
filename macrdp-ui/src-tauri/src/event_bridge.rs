@@ -42,27 +42,16 @@ impl ServerEventHandler for TauriEventBridge {
     }
 
     fn on_metrics(&self, metrics: Metrics) {
-        // Update tray directly (sync-safe)
-        let has_connections = {
-            // We can't hold async lock here, but we can check tray based on metrics
-            // If bitrate > 0, there's likely a connection
-            metrics.bitrate_kbps > 0
-        };
-        let state_str = if has_connections {
-            "connected"
-        } else {
-            "running"
-        };
-        crate::tray::update_tray_status(&self.app, state_str, &metrics);
-
         let app = self.app.clone();
-        let metrics_clone = metrics.clone();
         tokio::spawn(async move {
             if let Some(state) = app.try_state::<Arc<AppState>>() {
-                let mut guard = state.metrics.lock().await;
-                *guard = metrics_clone.clone();
+                *state.metrics.lock().await = metrics.clone();
+                // A static desktop can have zero bitrate while still connected.
+                let connected = metrics.timestamp != 0 && !state.connections.lock().await.is_empty();
+                let status = if connected { "connected" } else { "running" };
+                crate::tray::update_tray_status(&app, status, &metrics);
             }
-            let _ = app.emit("metrics", &metrics_clone);
+            let _ = app.emit("metrics", &metrics);
         });
     }
 

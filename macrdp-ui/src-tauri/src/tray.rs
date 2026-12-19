@@ -109,9 +109,7 @@ fn popover_position(
 
 /// Update the tray icon title to reflect the current server metrics.
 ///
-/// On macOS the tray title is displayed as text next to the icon:
-/// - When there is a connection (bitrate > 0) — show bitrate and latency
-/// - Otherwise — clear the title
+/// Show the measured output FPS and frame acknowledgement RTT while connected.
 pub fn update_tray_status(
     handle: &AppHandle,
     state: &str,
@@ -123,9 +121,7 @@ pub fn update_tray_status(
 
     match state {
         "connected" => {
-            let mbps = metrics.bitrate_kbps as f64 / 1000.0;
-            let ms = metrics.rtt_ms;
-            let title = format!("{:.1} Mbps | {:.0} ms", mbps, ms);
+            let title = format!("{} FPS | {:.0} ms", metrics.fps, metrics.rtt_ms);
             let _ = tray.set_title(Some(&title));
         }
         _ => {
