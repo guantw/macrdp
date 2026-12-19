@@ -14,7 +14,7 @@ export interface Metrics {
   // New fields
   encode_ms: number;
   avg_encode_ms: number | null;
-  net_ms: number;
+  net_ms: number | null; // Smoothed TCP RTT for the active RDP connection.
   last_frame_bytes: number;
   network_quality: number;
   pending_acks: number;

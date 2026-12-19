@@ -26,7 +26,7 @@ pub struct Metrics {
     /// Server display frames successfully written per second, not the configured target.
     pub fps: u32,
     pub bitrate_kbps: u64,
-    /// Round-trip time in milliseconds (serialized as "latency_ms" for JSON backward compat)
+    /// RDP frame acknowledgement round-trip time in milliseconds.
     #[serde(rename = "latency_ms")]
     pub rtt_ms: f64,
     pub bytes_sent: u64,
@@ -35,8 +35,8 @@ pub struct Metrics {
     pub encode_ms: f64,
     /// Mean duration of successful frame encodes in the last reporting interval (milliseconds).
     pub avg_encode_ms: Option<f64>,
-    /// Estimated network-only latency: rtt_ms minus encode_ms (milliseconds)
-    pub net_ms: f64,
+    /// Smoothed TCP round-trip time in milliseconds, if the connection has a sample.
+    pub net_ms: Option<f64>,
     /// Byte size of the last encoded frame
     pub last_frame_bytes: u32,
     /// Smoothed network quality score in [0.0, 1.0]

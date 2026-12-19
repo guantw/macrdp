@@ -549,6 +549,9 @@ async fn authenticated_sessions_deliver_frames_and_input_and_survive_failed_reco
                             }
                         }
                     }
+                    // This client receives bitmap updates without GFX frame ACKs.
+                    #[cfg(target_os = "macos")]
+                    assert!(gfx_state.lock().unwrap().tcp_rtt_ms().is_some());
                     let keys_before = observations.keys.load(Ordering::SeqCst);
                     let key = FastPathInput::single(FastPathInputEvent::KeyboardEvent(
                         KeyboardFlags::empty(),
@@ -601,6 +604,8 @@ async fn authenticated_sessions_deliver_frames_and_input_and_survive_failed_reco
     })
     .await
     .expect("RDP protocol test stalled");
+    #[cfg(target_os = "macos")]
+    assert_eq!(gfx_state.lock().unwrap().tcp_rtt_ms(), None);
     assert_eq!(observations.keys.load(Ordering::SeqCst), 4);
     assert_eq!(observations.live_displays.load(Ordering::SeqCst), 0);
     assert_eq!(observations.sessions_started.load(Ordering::SeqCst), 5);

@@ -114,7 +114,6 @@ impl ServerHandle {
     /// Current performance metrics.
     pub fn metrics(&self) -> Metrics {
         let gfx = self.gfx_state.lock().unwrap();
-        let net_ms = (gfx.rtt_ewma_ms - gfx.last_encode_ms).max(0.0);
         Metrics {
             fps: gfx.output_fps,
             bitrate_kbps: 0,
@@ -126,7 +125,7 @@ impl ServerHandle {
                 .as_secs(),
             encode_ms: gfx.last_encode_ms,
             avg_encode_ms: gfx.avg_encode_ms,
-            net_ms,
+            net_ms: gfx.tcp_rtt_ms(),
             last_frame_bytes: gfx.last_frame_bytes,
             network_quality: gfx.network_quality,
             pending_acks: gfx.pending_acks,
@@ -432,11 +431,12 @@ async fn start_server_inner(
                 handler_for_metrics.on_metrics(Metrics::default());
                 break;
             }
-            let (fps, rtt_ms, bytes_sent, encode_ms, avg_encode_ms, last_frame_bytes, network_quality, pending_acks) = {
+            let (fps, rtt_ms, net_ms, bytes_sent, encode_ms, avg_encode_ms, last_frame_bytes, network_quality, pending_acks) = {
                 let mut gfx = metrics_gfx.lock().unwrap();
                 (
                     gfx.sample_output_fps(Instant::now()),
                     gfx.rtt_ewma_ms,
+                    gfx.tcp_rtt_ms(),
                     gfx.total_bytes_sent,
                     gfx.last_encode_ms,
                     gfx.sample_encode_ms(),
@@ -448,7 +448,6 @@ async fn start_server_inner(
             let delta_bytes = bytes_sent.saturating_sub(prev_bytes_sent);
             prev_bytes_sent = bytes_sent;
             let bitrate_kbps = delta_bytes * 8 / 1000;
-            let net_ms = (rtt_ms - encode_ms).max(0.0);
             let timestamp = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()

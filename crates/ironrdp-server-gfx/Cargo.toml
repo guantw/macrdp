@@ -155,6 +155,9 @@ optional = true
 version = "7.2"
 optional = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+
 [dev-dependencies.tokio]
 version = "1"
 features = ["sync", "time"]

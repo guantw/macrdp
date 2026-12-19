@@ -243,8 +243,10 @@ pub struct GfxState {
     /// Send timestamps for RTT calculation: fixed ring indexed by `frame_id % SEND_TIME_SLOTS`,
     /// each slot stores `(frame_id, send_instant)` so stale entries are detected on lookup.
     pub frame_send_times: [Option<(u32, std::time::Instant)>; SEND_TIME_SLOTS],
-    /// Exponentially weighted moving average RTT in ms
+    /// Smoothed time from preparing an encoded frame to its RDP acknowledgement.
     pub rtt_ewma_ms: f64,
+    #[cfg(target_os = "macos")]
+    pub(crate) metrics_fd: std::sync::Weak<std::os::fd::OwnedFd>,
     /// Last frame encode time in ms
     pub last_encode_ms: f64,
     /// Mean per encoded frame in the last metrics interval; None when no frame was encoded.
@@ -311,6 +313,8 @@ impl GfxState {
             network_quality: 1.0,
             frame_send_times: [None; SEND_TIME_SLOTS],
             rtt_ewma_ms: 0.0,
+            #[cfg(target_os = "macos")]
+            metrics_fd: std::sync::Weak::new(),
             last_encode_ms: 0.0,
             avg_encode_ms: None,
             encode_ms_since_sample: 0.0,
@@ -336,6 +340,35 @@ impl GfxState {
             max_pointer_size: 32,
             suppress_notify: Arc::new(tokio::sync::Notify::new()),
         }
+    }
+
+    /// Kernel-smoothed TCP round-trip time for this session, independent of
+    /// frame acknowledgements and encoding. Darwin reports tcpi_srtt in ms.
+    #[cfg(target_os = "macos")]
+    pub fn tcp_rtt_ms(&self) -> Option<f64> {
+        use std::os::fd::AsRawFd;
+
+        let fd = self.metrics_fd.upgrade()?;
+        // SAFETY: tcp_connection_info contains integers and padding. Initialize
+        // it before the call because the kernel can return a shorter structure.
+        let mut info: libc::tcp_connection_info = unsafe { std::mem::zeroed() };
+        let mut len = std::mem::size_of_val(&info) as libc::socklen_t;
+        // SAFETY: fd stays live and the writable buffer is exactly len bytes.
+        let result = unsafe {
+            libc::getsockopt(
+                fd.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_CONNECTION_INFO,
+                std::ptr::addr_of_mut!(info).cast(),
+                &mut len,
+            )
+        };
+        (result == 0 && info.tcpi_srtt > 0).then_some(f64::from(info.tcpi_srtt))
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn tcp_rtt_ms(&self) -> Option<f64> {
+        None
     }
 
     /// Called only after all bytes of a display frame have been written successfully.
@@ -930,8 +963,6 @@ impl DvcProcessor for GfxHandler {
 
                 // Log stats every 60 acked frames (~1 second at 60fps)
                 if ack.frame_id % 60 == 0 {
-                    let net_ms = (state.rtt_ewma_ms - state.last_encode_ms).max(0.0);
-
                     // Compute instant bitrate stats from samples since last log
                     let n = state.bitrate_samples.len() as f64;
                     let (inst_avg, inst_std) = if n > 0.0 {
@@ -946,10 +977,10 @@ impl DvcProcessor for GfxHandler {
                     let inst_min = if state.bitrate_min < f64::MAX { state.bitrate_min } else { 0.0 };
 
                     info!(
-                        "RTT {:.1}ms | encode {:.1}ms | net {:.1}ms | instant {:.1}/{:.1}/{:.1} Mbps (avg/max/min) | std {:.1} | {}KB/f | {} pending",
+                        tcp_rtt_ms = state.tcp_rtt_ms(),
+                        "RTT {:.1}ms | encode {:.1}ms | instant {:.1}/{:.1}/{:.1} Mbps (avg/max/min) | std {:.1} | {}KB/f | {} pending",
                         state.rtt_ewma_ms,
                         state.last_encode_ms,
-                        net_ms,
                         inst_avg,
                         inst_max,
                         inst_min,

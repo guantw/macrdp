@@ -381,6 +381,13 @@ impl RdpServer {
 
     async fn run_connection_inner(&mut self, stream: TcpStream) -> Result<()> {
         let peer_ip = stream.peer_addr().map(|addr| addr.ip()).ok();
+        // Keep the metrics descriptor local to this future. Cancellation must
+        // close it even when the shared graphics state outlives the connection.
+        #[cfg(target_os = "macos")]
+        let metrics_fd = {
+            use std::os::fd::AsFd;
+            stream.as_fd().try_clone_to_owned().ok().map(Arc::new)
+        };
         // SVC chunks are only 1600 bytes; Nagle would batch them and add latency to every frame.
         if let Err(e) = stream.set_nodelay(true) {
             warn!("Failed to set TCP_NODELAY: {e}");
@@ -391,6 +398,10 @@ impl RdpServer {
             let mut gs = self.gfx_state.lock().unwrap();
             gs.reset_session();
             gs.peer_addr = peer_ip;
+            #[cfg(target_os = "macos")]
+            if let Some(fd) = &metrics_fd {
+                gs.metrics_fd = Arc::downgrade(fd);
+            }
             gs.resolution.take()
         };
 
