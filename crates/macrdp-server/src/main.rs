@@ -58,7 +58,9 @@ struct CliHandler {
 impl ServerEventHandler for CliHandler {
     fn on_status_change(&self, status: ServerStatus) {
         if !status.running {
-            *self.error.lock().unwrap() = Some(status.state);
+            if status.state == "error" {
+                *self.error.lock().unwrap() = Some(status.state);
+            }
             self.exited.notify_one();
         }
     }
@@ -122,8 +124,10 @@ async fn main() -> Result<()> {
             Ok(())
         }
         _ = handler.exited.notified() => {
-            let msg = handler.error.lock().unwrap().take().unwrap_or_default();
-            Err(anyhow::anyhow!("RDP server error: {msg}"))
+            match handler.error.lock().unwrap().take() {
+                Some(message) => Err(anyhow::anyhow!("RDP server error: {message}")),
+                None => Ok(()),
+            }
         }
     };
 
