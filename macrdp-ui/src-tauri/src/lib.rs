@@ -1,3 +1,4 @@
+mod about;
 mod commands;
 mod database;
 mod event_bridge;
@@ -138,7 +139,7 @@ pub fn run() {
             commands::get_logs,
             commands::get_connection_history,
             commands::get_traffic_stats,
-            commands::check_for_updates,
+            about::open_about_link,
             commands::show_main_window,
             commands::open_system_preferences,
             permissions::reveal_current_app,

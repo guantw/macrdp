@@ -347,14 +347,6 @@ pub fn get_traffic_stats(
 }
 
 #[tauri::command]
-pub fn check_for_updates() -> Result<serde_json::Value, String> {
-    Ok(serde_json::json!({
-        "current_version": env!("CARGO_PKG_VERSION"),
-        "available": false,
-    }))
-}
-
-#[tauri::command]
 pub fn show_main_window(app: tauri::AppHandle) -> Result<(), String> {
     if let Some(window) = app.get_webview_window("main") {
         window.show().map_err(|e: tauri::Error| e.to_string())?;
