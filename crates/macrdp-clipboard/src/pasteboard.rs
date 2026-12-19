@@ -82,7 +82,7 @@ impl PasteboardBridge {
 
     /// Read image data from the pasteboard as PNG bytes.
     ///
-    /// Tries PNG first, then falls back to TIFF (converting to PNG via the
+    /// Tries PNG first, then falls back to TIFF or JPEG (converting to PNG via the
     /// `image` crate).
     pub fn read_image(&self) -> Option<Vec<u8>> {
         let pb = NSPasteboard::generalPasteboard();
@@ -93,13 +93,13 @@ impl PasteboardBridge {
             return Some(data.to_vec());
         }
 
-        // Fallback: TIFF -> PNG via image crate.
-        let tiff_type: &NSString = unsafe { NSPasteboardTypeTIFF };
-        if let Some(data) = pb.dataForType(tiff_type) {
-            let bytes = data.to_vec();
-            match tiff_to_png(&bytes) {
-                Ok(png) => return Some(png),
-                Err(e) => warn!("pasteboard: failed to convert TIFF to PNG: {e}"),
+        let jpeg = NSString::from_str("public.jpeg");
+        for image_type in [unsafe { NSPasteboardTypeTIFF }, &jpeg] {
+            if let Some(data) = pb.dataForType(image_type) {
+                match image_to_png(&data.to_vec()) {
+                    Ok(png) => return Some(png),
+                    Err(e) => warn!("pasteboard: failed to convert image to PNG: {e}"),
+                }
             }
         }
 
@@ -259,12 +259,11 @@ fn file_url_str_to_path(url: &str) -> Option<PathBuf> {
     objc2_foundation::NSURL::URLWithString(&NSString::from_str(url))?.to_file_path()
 }
 
-/// Convert raw TIFF bytes to PNG bytes using the `image` crate.
-fn tiff_to_png(tiff: &[u8]) -> anyhow::Result<Vec<u8>> {
+fn image_to_png(data: &[u8]) -> anyhow::Result<Vec<u8>> {
     use image::ImageFormat;
     use std::io::Cursor;
 
-    let img = image::load_from_memory_with_format(tiff, ImageFormat::Tiff)?;
+    let img = image::load_from_memory(data)?;
     let mut out = Vec::new();
     img.write_to(&mut Cursor::new(&mut out), ImageFormat::Png)?;
     Ok(out)

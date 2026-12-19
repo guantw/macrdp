@@ -46,6 +46,7 @@ pub fn unwrap_html_format(data: &[u8]) -> Option<String> {
             start_fragment = val.trim().parse::<usize>().ok();
         } else if let Some(val) = line.strip_prefix("EndFragment:") {
             end_fragment = val.trim().parse::<usize>().ok();
+            if start_fragment.is_some() { break; }
         }
     }
 
