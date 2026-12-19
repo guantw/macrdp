@@ -234,7 +234,7 @@ pub async fn set_config(
     value: serde_json::Value,
     state: State<'_, Arc<AppState>>,
 ) -> Result<SetConfigResponse, String> {
-    tracing::info!("set_config: key={key}, value={value}");
+    tracing::info!(%key, "Updating configuration");
 
     let mut guard = state.server_handle.lock().await;
     let restart_required = {

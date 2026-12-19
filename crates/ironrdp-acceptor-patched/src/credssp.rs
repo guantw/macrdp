@@ -137,7 +137,7 @@ impl<'a> CredsspSequence<'a> {
         match self.state {
             CredsspState::Ongoing => {
                 let message = TsRequest::from_buffer(input).map_err(|e| custom_err!("TsRequest", e))?;
-                debug!(?message, "Received");
+                debug!("Received CredSSP message");
                 Ok(Some(message))
             }
             _ => Err(general_err!(
@@ -166,7 +166,7 @@ impl<'a> CredsspSequence<'a> {
 
         self.state = next_state;
         if let Some(ts_request) = ts_request {
-            debug!(?ts_request, "Send");
+            debug!("Sending CredSSP message");
             let length = usize::from(ts_request.buffer_len());
             let unfilled_buffer = output.unfilled_to(length);
 

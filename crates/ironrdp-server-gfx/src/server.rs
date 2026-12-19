@@ -511,7 +511,7 @@ impl RdpServer {
                             self.set_credentials(Some(creds));
                         }
                         ev => {
-                            debug!("Unexpected event {:?}", ev);
+                            debug!(kind = ?std::mem::discriminant(&ev), "Unexpected event");
                         }
                     }
                 },
@@ -774,7 +774,7 @@ impl RdpServer {
         // 4 frames should roughly corresponds to hundreds of ms in regular setups.
         let mut wave_limit = 4;
         for event in events.drain(..) {
-            trace!(?event, "Dispatching");
+            trace!(kind = ?std::mem::discriminant(&event), "Dispatching");
             match event {
                 ServerEvent::Quit(reason) => {
                     debug!("Got quit event: {reason}");
@@ -1353,7 +1353,7 @@ impl RdpServer {
     }
 
     pub fn set_credentials(&mut self, creds: Option<Credentials>) {
-        debug!(?creds, "Changing credentials");
+        debug!("Changing credentials");
         self.creds = creds
     }
 }

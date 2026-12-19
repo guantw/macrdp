@@ -93,7 +93,7 @@ async fn main() -> Result<()> {
 
     eprintln!("Log file: {}", log_path.display());
 
-    tracing::info!(?config, "macrdp server starting");
+    tracing::info!(port = config.port, "macrdp server starting");
 
     // Create shared performance stats (enabled via --perf flag)
     let perf_stats = if cli.perf {
