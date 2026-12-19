@@ -39,8 +39,9 @@ export const api = {
       "check_for_updates"
     ),
   showMainWindow: () => invoke<void>("show_main_window"),
-  openSystemPreferences: (pane: string) =>
+  openSystemPreferences: (pane: keyof PermissionStatus) =>
     invoke<void>("open_system_preferences", { pane }),
+  revealCurrentApp: () => invoke<void>("reveal_current_app"),
   quitApp: () => invoke<void>("quit_app"),
   getAutostart: () => invoke<boolean>("get_autostart"),
   setAutostart: (enabled: boolean) =>

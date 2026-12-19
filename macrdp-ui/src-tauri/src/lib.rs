@@ -141,6 +141,7 @@ pub fn run() {
             commands::check_for_updates,
             commands::show_main_window,
             commands::open_system_preferences,
+            permissions::reveal_current_app,
             commands::quit_app,
             commands::get_autostart,
             commands::set_autostart,

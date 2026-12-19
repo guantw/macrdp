@@ -1,4 +1,3 @@
-import { useState, useEffect } from "react";
 import { Link, useLocation } from "react-router-dom";
 import {
   Monitor,
@@ -9,7 +8,6 @@ import {
   Activity,
   Info,
 } from "lucide-react";
-import { api } from "../lib/ipc";
 import type { PermissionStatus } from "../lib/types";
 import ThemeToggle from "./ThemeToggle";
 
@@ -35,19 +33,11 @@ const navGroups = [
   },
 ];
 
-function Sidebar() {
-  const [perms, setPerms] = useState<PermissionStatus | null>(null);
+function Sidebar({ permissions }: { permissions?: PermissionStatus | null }) {
   const location = useLocation();
 
-  useEffect(() => {
-    const check = () => api.getPermissions().then(setPerms).catch(() => {});
-    check();
-    const interval = setInterval(check, 5000);
-    return () => clearInterval(interval);
-  }, []);
-
   const hasPermissionIssue =
-    perms !== null && (!perms.screen_capture || !perms.accessibility);
+    permissions && (!permissions.screen_capture || !permissions.accessibility);
 
   const isActive = (path: string) =>
     path === "/" ? location.pathname === "/" : location.pathname.startsWith(path);

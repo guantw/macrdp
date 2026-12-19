@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Routes, Route, useNavigate } from "react-router-dom";
 import Sidebar from "./components/Sidebar";
 import Dashboard from "./pages/Dashboard";
@@ -10,11 +10,32 @@ import Statistics from "./pages/Statistics";
 import About from "./pages/About";
 import Popover from "./pages/Popover";
 import { api } from "./lib/ipc";
+import type { PermissionStatus } from "./lib/types";
 import { ThemeProvider } from "./contexts/ThemeContext";
 
 function MainLayout() {
   const [initialized, setInitialized] = useState(false);
+  const [permissions, setPermissions] = useState<PermissionStatus | null>();
+  const checkId = useRef(0);
   const navigate = useNavigate();
+
+  const refreshPermissions = useCallback(() => {
+    const id = ++checkId.current;
+    return api.getPermissions().catch(() => null).then((result) => {
+      if (checkId.current === id) setPermissions(result);
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!initialized) return;
+    refreshPermissions();
+    const timer = window.setInterval(refreshPermissions, 5000);
+    window.addEventListener("focus", refreshPermissions);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", refreshPermissions);
+    };
+  }, [initialized, refreshPermissions]);
 
   useEffect(() => {
     // 先检查服务是否在运行，只有运行中才检查权限
@@ -48,14 +69,16 @@ function MainLayout() {
 
   return (
     <div className="flex h-screen w-screen overflow-hidden">
-      <Sidebar />
+      <Sidebar permissions={permissions} />
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
         <main className="flex-1 overflow-auto bg-bg p-6">
           <Routes>
             <Route path="/" element={<Dashboard />} />
             <Route path="/settings" element={<Settings />} />
             <Route path="/keyboard" element={<KeyboardSettings />} />
-            <Route path="/permissions" element={<Permissions />} />
+            <Route path="/permissions" element={
+              <Permissions permissions={permissions} onRefresh={refreshPermissions} />
+            } />
             <Route path="/logs" element={<Logs />} />
             <Route path="/statistics" element={<Statistics />} />
             <Route path="/about" element={<About />} />
