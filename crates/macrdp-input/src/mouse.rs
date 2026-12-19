@@ -36,12 +36,16 @@ const MULTI_CLICK_SLOP: u32 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MouseButton {
-    Left,
-    Right,
-    Middle,
+    Left = 0,
+    Right = 1,
+    Middle = 2,
+    Button4 = 3,
+    Button5 = 4,
 }
 
 impl MouseButton {
+    const ALL: [Self; 5] = [Self::Left, Self::Right, Self::Middle, Self::Button4, Self::Button5];
+
     fn bit(self) -> u8 {
         1 << (self as u8)
     }
@@ -50,7 +54,9 @@ impl MouseButton {
         match self {
             MouseButton::Left => CGMouseButton::Left,
             MouseButton::Right => CGMouseButton::Right,
-            MouseButton::Middle => CGMouseButton::Center,
+            // The binding has only three constructor values. OtherMouse events
+            // carry the actual zero-based button number in their event field.
+            Self::Middle | Self::Button4 | Self::Button5 => CGMouseButton::Center,
         }
     }
 
@@ -58,7 +64,7 @@ impl MouseButton {
         match self {
             MouseButton::Left => CGEventType::LeftMouseDragged,
             MouseButton::Right => CGEventType::RightMouseDragged,
-            MouseButton::Middle => CGEventType::OtherMouseDragged,
+            Self::Middle | Self::Button4 | Self::Button5 => CGEventType::OtherMouseDragged,
         }
     }
 
@@ -68,8 +74,8 @@ impl MouseButton {
             (MouseButton::Left, false) => CGEventType::LeftMouseUp,
             (MouseButton::Right, true) => CGEventType::RightMouseDown,
             (MouseButton::Right, false) => CGEventType::RightMouseUp,
-            (MouseButton::Middle, true) => CGEventType::OtherMouseDown,
-            (MouseButton::Middle, false) => CGEventType::OtherMouseUp,
+            (_, true) => CGEventType::OtherMouseDown,
+            (_, false) => CGEventType::OtherMouseUp,
         }
     }
 }
@@ -136,6 +142,12 @@ impl MouseInjector {
             .map_err(|_| anyhow::anyhow!("Failed to create CGEventSource"))
     }
 
+    pub fn location() -> Result<(f64, f64)> {
+        let point = CGEvent::new(Self::source()?)
+            .map_err(|_| anyhow::anyhow!("Failed to read pointer location"))?.location();
+        Ok((point.x, point.y))
+    }
+
     pub fn set_keyboard_modifiers(&mut self, keyboard: Option<&KeyboardInjector>) {
         self.state.keyboard_modifiers = keyboard.map(KeyboardInjector::modifier_flags);
     }
@@ -150,14 +162,24 @@ impl MouseInjector {
         }
     }
 
-    /// Highest-priority held button, if any (Left > Right > Middle).
+    /// Prefer the primary buttons when multiple buttons are held.
     fn held_button(&self) -> Option<MouseButton> {
-        [MouseButton::Left, MouseButton::Right, MouseButton::Middle]
+        MouseButton::ALL
             .into_iter()
             .find(|b| self.state.pressed & b.bit() != 0)
     }
 
     pub fn move_to(&mut self, x: i32, y: i32) -> Result<()> {
+        self.motion_event(x, y, None)?.post(CGEventTapLocation::HID);
+        Ok(())
+    }
+
+    pub fn move_relative(&mut self, x: i32, y: i32, dx: i32, dy: i32) -> Result<()> {
+        self.motion_event(x, y, Some((dx, dy)))?.post(CGEventTapLocation::HID);
+        Ok(())
+    }
+
+    fn motion_event(&self, x: i32, y: i32, delta: Option<(i32, i32)>) -> Result<CGEvent> {
         let point = CGPoint::new(x as f64, y as f64);
         let source = Self::source()?;
         let (event_type, cg_button) = match self.held_button() {
@@ -168,19 +190,26 @@ impl MouseInjector {
             .map_err(|_| anyhow::anyhow!("Failed to create mouse move event"))?;
 
         if let Some(b) = self.held_button() {
-            event.set_integer_value_field(EventField::MOUSE_EVENT_BUTTON_NUMBER, b.cg() as i64);
+            event.set_integer_value_field(EventField::MOUSE_EVENT_BUTTON_NUMBER, b as i64);
             if let Some(lc) = self.state.last_click.filter(|lc| lc.button == b) {
                 event.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, lc.count);
             }
         }
 
+        if let Some((dx, dy)) = delta {
+            event.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_X, i64::from(dx));
+            event.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_Y, i64::from(dy));
+        }
         self.apply_modifiers(&event);
-        event.post(CGEventTapLocation::HID);
-        tracing::trace!(x, y, ?event_type, "Mouse moved");
-        Ok(())
+        Ok(event)
     }
 
     pub fn button_event(&mut self, button: MouseButton, pressed: bool, x: i32, y: i32) -> Result<()> {
+        self.make_button_event(button, pressed, x, y)?.post(CGEventTapLocation::HID);
+        Ok(())
+    }
+
+    fn make_button_event(&mut self, button: MouseButton, pressed: bool, x: i32, y: i32) -> Result<CGEvent> {
         let point = CGPoint::new(x as f64, y as f64);
 
         let click_count = if pressed {
@@ -201,12 +230,21 @@ impl MouseInjector {
         let event = CGEvent::new_mouse_event(source, button.down_up_type(pressed), point, button.cg())
             .map_err(|_| anyhow::anyhow!("Failed to create mouse button event"))?;
         event.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, click_count);
-        event.set_integer_value_field(EventField::MOUSE_EVENT_BUTTON_NUMBER, button.cg() as i64);
+        event.set_integer_value_field(EventField::MOUSE_EVENT_BUTTON_NUMBER, button as i64);
 
         self.apply_modifiers(&event);
-        event.post(CGEventTapLocation::HID);
-        tracing::trace!(?button, pressed, x, y, click_count, "Mouse button event");
-        Ok(())
+        Ok(event)
+    }
+
+    pub fn release_all(&mut self, x: i32, y: i32) {
+        for button in MouseButton::ALL {
+            if self.state.pressed & button.bit() != 0 {
+                if let Err(error) = self.button_event(button, false, x, y) {
+                    tracing::warn!(%error, ?button, "Failed to release mouse button");
+                }
+            }
+        }
+        self.state = MouseState::default();
     }
 
     /// Scroll by RDP wheel units (±120 per notch). Positive vertical = away from user (scroll up).
@@ -294,8 +332,25 @@ mod tests {
     }
 
     #[test]
+    fn side_buttons_preserve_number_and_relative_drag_without_posting() {
+        let mut mouse = MouseInjector::new().unwrap();
+        for (button, number) in [(MouseButton::Button4, 3), (MouseButton::Button5, 4)] {
+            let down = mouse.make_button_event(button, true, 20, 30).unwrap();
+            let drag = mouse.motion_event(16, 32, Some((-4, 2))).unwrap();
+            let up = mouse.make_button_event(button, false, 16, 32).unwrap();
+            assert!(matches!(down.get_type(), CGEventType::OtherMouseDown));
+            assert!(matches!(drag.get_type(), CGEventType::OtherMouseDragged));
+            assert!(matches!(up.get_type(), CGEventType::OtherMouseUp));
+            assert_eq!(drag.get_integer_value_field(EventField::MOUSE_EVENT_DELTA_X), -4);
+            assert_eq!(drag.get_integer_value_field(EventField::MOUSE_EVENT_DELTA_Y), 2);
+            for event in [down, drag, up] {
+                assert_eq!(event.get_integer_value_field(EventField::MOUSE_EVENT_BUTTON_NUMBER), number);
+            }
+        }
+    }
+
+    #[test]
     fn button_bits_are_distinct() {
-        let bits = [MouseButton::Left.bit(), MouseButton::Right.bit(), MouseButton::Middle.bit()];
-        assert_eq!(bits, [1, 2, 4]);
+        assert_eq!(MouseButton::ALL.map(MouseButton::bit), [1, 2, 4, 8, 16]);
     }
 }

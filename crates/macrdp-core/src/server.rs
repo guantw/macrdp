@@ -627,7 +627,7 @@ fn run_server_thread(args: ServerThreadArgs) -> bool {
         let fixed_resolution = (args.config.width > 0 && args.config.height > 0) || res_fixed;
         let bitrate_override = args.config.bitrate_mbps.map(|mbps| mbps * 1_000_000);
         let show_cursor = args.config.show_cursor.unwrap_or(true);
-        let cursor_pdu = show_cursor && args.config.cursor_mode.as_deref() != Some("embedded");
+        let cursor_pdu = args.config.cursor_mode.as_deref() != Some("embedded");
         let disconnect_action = Arc::new(Mutex::new(args.config.disconnect_action));
         let mut display = MacDisplay::new(
             args.width,

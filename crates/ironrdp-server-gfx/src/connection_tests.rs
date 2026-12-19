@@ -32,6 +32,8 @@ struct Observations {
     display_attempts: AtomicUsize,
     live_displays: AtomicUsize,
     keys: AtomicUsize,
+    click: std::sync::Mutex<Option<(u16, u16)>>,
+    side_drag: std::sync::Mutex<Vec<MouseEvent>>,
     fail_next_display: AtomicBool,
     end_display: tokio::sync::Notify,
     sessions_started: AtomicUsize,
@@ -160,7 +162,17 @@ impl RdpServerInputHandler for TestInput {
             self.0.keys_held.store(true, Ordering::SeqCst);
         }
     }
-    fn mouse(&mut self, _: MouseEvent) {}
+    fn mouse(&mut self, event: MouseEvent) {
+        self.0.side_drag.lock().unwrap().push(event);
+    }
+    fn mouse_at(&mut self, event: MouseEvent, x: u16, y: u16) {
+        if matches!(event, MouseEvent::LeftPressed) {
+            *self.0.click.lock().unwrap() = Some((x, y));
+        } else {
+            assert_eq!((x, y), (31, 18));
+            self.mouse(event);
+        }
+    }
     fn release_all(&mut self) {
         self.0.keys_held.store(false, Ordering::SeqCst);
     }
@@ -549,6 +561,21 @@ async fn authenticated_sessions_deliver_frames_and_input_and_survive_failed_reco
                             }
                         }
                     }
+                    use ironrdp_pdu::input::{mouse::PointerFlags, MousePdu};
+                    let click = FastPathInput::single(FastPathInputEvent::MouseEvent(MousePdu {
+                        flags: PointerFlags::LEFT_BUTTON | PointerFlags::DOWN,
+                        x_position: 25, y_position: 17, number_of_wheel_rotation_units: 0,
+                    }));
+                    framed.write_all(&ironrdp_core::encode_vec(&click).unwrap()).await.unwrap();
+                    use ironrdp_pdu::input::{mouse_x::PointerXFlags, MouseXPdu};
+                    let side = FastPathInput::single(FastPathInputEvent::MouseEventEx(MouseXPdu {
+                        flags: PointerXFlags::BUTTON1 | PointerXFlags::DOWN,
+                        x_position: 31, y_position: 18,
+                    }));
+                    framed.write_all(&ironrdp_core::encode_vec(&side).unwrap()).await.unwrap();
+                    // Single fast-path MouseRel event, MOVE | XBUTTON1 up, dx=-4, dy=2.
+                    // The client encoder emits only the header for this event type.
+                    framed.write_all(&[0x04, 9, 0xa0, 1, 8, 0xfc, 0xff, 2, 0]).await.unwrap();
                     // This client receives bitmap updates without GFX frame ACKs.
                     #[cfg(target_os = "macos")]
                     assert!(gfx_state.lock().unwrap().tcp_rtt_ms().is_some());
@@ -564,6 +591,10 @@ async fn authenticated_sessions_deliver_frames_and_input_and_survive_failed_reco
                     while observations.keys.load(Ordering::SeqCst) == keys_before {
                         tokio::time::sleep(Duration::from_millis(1)).await;
                     }
+                    assert_eq!(observations.click.lock().unwrap().take(), Some((25, 17)));
+                    let drag = std::mem::take(&mut *observations.side_drag.lock().unwrap());
+                    assert!(matches!(drag.as_slice(), [MouseEvent::Button4Pressed,
+                        MouseEvent::RelMove { x: -4, y: 2 }, MouseEvent::Button4Released]));
                     if successful_connections == 1 {
                         // Keep the peer open. A terminal display error must release this session
                         // (including the held key) so the following client can connect.

@@ -73,7 +73,19 @@ pub enum MouseEvent {
 pub trait RdpServerInputHandler: Send {
     fn keyboard(&mut self, event: KeyboardEvent);
     fn mouse(&mut self, event: MouseEvent);
-    /// Release any injected keys when the client connection ends.
+    /// Absolute packets carry coordinates even when no move preceded the click.
+    fn mouse_at(&mut self, event: MouseEvent, _x: u16, _y: u16) {
+        self.mouse(event);
+    }
+    /// A relative button packet may also move the pointer. Apply the motion
+    /// with the previous button state so a release ends a drag at its final point.
+    fn mouse_relative(&mut self, event: MouseEvent, x: i32, y: i32) {
+        if (x != 0 || y != 0) && !matches!(event, MouseEvent::RelMove { .. } | MouseEvent::Scroll { .. }) {
+            self.mouse(MouseEvent::RelMove { x, y });
+        }
+        self.mouse(event);
+    }
+    /// Release injected keys and buttons when the client connection ends.
     fn release_all(&mut self) {}
 }
 
@@ -204,15 +216,15 @@ impl From<MouseXPdu> for MouseEvent {
     fn from(value: MouseXPdu) -> Self {
         if value.flags.contains(PointerXFlags::BUTTON1) {
             if value.flags.contains(PointerXFlags::DOWN) {
-                MouseEvent::LeftPressed
+                MouseEvent::Button4Pressed
             } else {
-                MouseEvent::LeftReleased
+                MouseEvent::Button4Released
             }
         } else if value.flags.contains(PointerXFlags::BUTTON2) {
             if value.flags.contains(PointerXFlags::DOWN) {
-                MouseEvent::RightPressed
+                MouseEvent::Button5Pressed
             } else {
-                MouseEvent::RightReleased
+                MouseEvent::Button5Released
             }
         } else {
             MouseEvent::Move {
@@ -285,6 +297,18 @@ impl From<ainput::MousePdu> for MouseEvent {
                 MouseEvent::MiddlePressed
             } else {
                 MouseEvent::MiddleReleased
+            }
+        } else if value.flags.contains(MouseEventFlags::XBUTTON1) {
+            if value.flags.contains(MouseEventFlags::DOWN) {
+                MouseEvent::Button4Pressed
+            } else {
+                MouseEvent::Button4Released
+            }
+        } else if value.flags.contains(MouseEventFlags::XBUTTON2) {
+            if value.flags.contains(MouseEventFlags::DOWN) {
+                MouseEvent::Button5Pressed
+            } else {
+                MouseEvent::Button5Released
             }
         } else if value.flags.contains(MouseEventFlags::WHEEL) {
             MouseEvent::Scroll { x: value.x, y: value.y }

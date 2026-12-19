@@ -101,7 +101,7 @@ impl RdpServerSecurity {
 }
 
 struct AInputHandler {
-    handler: Arc<Mutex<Box<dyn RdpServerInputHandler>>>,
+    handler: Arc<std::sync::Mutex<Box<dyn RdpServerInputHandler>>>,
 }
 
 impl_as_any!(AInputHandler);
@@ -126,10 +126,16 @@ impl dvc::DvcProcessor for AInputHandler {
 
         match decode(payload).map_err(|e| decode_err!(e))? {
             ClientPdu::Mouse(pdu) => {
-                let handler = Arc::clone(&self.handler);
-                task::spawn_blocking(move || {
-                    handler.blocking_lock().mouse(pdu.into());
-                });
+                // Process in wire order, before a subsequent release or session teardown.
+                let mut handler = self.handler.lock().unwrap();
+                let (x, y) = (pdu.x, pdu.y);
+                if pdu.flags.contains(ironrdp_ainput::MouseEventFlags::REL) {
+                    handler.mouse_relative(pdu.into(), x, y);
+                } else if let (Ok(x), Ok(y)) = (u16::try_from(x), u16::try_from(y)) {
+                    handler.mouse_at(pdu.into(), x, y);
+                } else {
+                    handler.mouse(pdu.into());
+                }
             }
         }
 
@@ -220,7 +226,7 @@ impl DisplayControlHandler for DisplayControlBackend {
 pub struct RdpServer {
     opts: RdpServerOptions,
     // FIXME: replace with a channel and poll/process the handler?
-    handler: Arc<Mutex<Box<dyn RdpServerInputHandler>>>,
+    handler: Arc<std::sync::Mutex<Box<dyn RdpServerInputHandler>>>,
     display: Arc<Mutex<Box<dyn RdpServerDisplay>>>,
     static_channels: StaticChannelSet,
     sound_factory: Option<Box<dyn SoundServerFactory>>,
@@ -280,7 +286,7 @@ impl RdpServer {
         }
         Self {
             opts,
-            handler: Arc::new(Mutex::new(handler)),
+            handler: Arc::new(std::sync::Mutex::new(handler)),
             display: Arc::new(Mutex::new(display)),
             static_channels: StaticChannelSet::new(),
             sound_factory,
@@ -376,7 +382,7 @@ impl RdpServer {
 
     /// Also called when the owner cancels the server during an active connection.
     pub async fn release_inputs(&self) {
-        self.handler.lock().await.release_all();
+        self.handler.lock().unwrap().release_all();
     }
 
     async fn run_connection_inner(&mut self, stream: TcpStream) -> Result<()> {
@@ -1160,7 +1166,7 @@ impl RdpServer {
 
     async fn handle_fastpath(&mut self, input: FastPathInput) {
         for event in input.input_events().iter().copied() {
-            let mut handler = self.handler.lock().await;
+            let mut handler = self.handler.lock().unwrap();
             match event {
                 FastPathInputEvent::KeyboardEvent(flags, key) => {
                     handler.keyboard((key, flags).into());
@@ -1175,15 +1181,15 @@ impl RdpServer {
                 }
 
                 FastPathInputEvent::MouseEvent(mouse) => {
-                    handler.mouse(mouse.into());
+                    handler.mouse_at(mouse.into(), mouse.x_position, mouse.y_position);
                 }
 
                 FastPathInputEvent::MouseEventEx(mouse) => {
-                    handler.mouse(mouse.into());
+                    handler.mouse_at(mouse.into(), mouse.x_position, mouse.y_position);
                 }
 
                 FastPathInputEvent::MouseEventRel(mouse) => {
-                    handler.mouse(mouse.into());
+                    handler.mouse_relative(mouse.into(), mouse.x_delta.into(), mouse.y_delta.into());
                 }
 
                 FastPathInputEvent::QoeEvent(quality) => {
@@ -1285,7 +1291,7 @@ impl RdpServer {
 
     async fn handle_input_event(&mut self, input: InputEventPdu) {
         for event in input.0 {
-            let mut handler = self.handler.lock().await;
+            let mut handler = self.handler.lock().unwrap();
             match event {
                 ironrdp_pdu::input::InputEvent::ScanCode(key) => {
                     handler.keyboard((key.key_code, key.flags).into());
@@ -1300,15 +1306,15 @@ impl RdpServer {
                 }
 
                 ironrdp_pdu::input::InputEvent::Mouse(mouse) => {
-                    handler.mouse(mouse.into());
+                    handler.mouse_at(mouse.into(), mouse.x_position, mouse.y_position);
                 }
 
                 ironrdp_pdu::input::InputEvent::MouseX(mouse) => {
-                    handler.mouse(mouse.into());
+                    handler.mouse_at(mouse.into(), mouse.x_position, mouse.y_position);
                 }
 
                 ironrdp_pdu::input::InputEvent::MouseRel(mouse) => {
-                    handler.mouse(mouse.into());
+                    handler.mouse_relative(mouse.into(), mouse.x_delta.into(), mouse.y_delta.into());
                 }
 
                 ironrdp_pdu::input::InputEvent::Unused(_) => {}

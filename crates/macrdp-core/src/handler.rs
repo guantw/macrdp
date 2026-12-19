@@ -37,27 +37,41 @@ impl MouseCoordMapper {
     }
 
     pub fn map(&self, rdp_x: u16, rdp_y: u16) -> (i32, i32) {
+        let (x, y) = self.pointer(None, rdp_x.into(), rdp_y.into());
+        (x.floor() as i32, y.floor() as i32)
+    }
+
+    // Keep sub-point precision until injection: two one-pixel moves on a 2x
+    // display must advance one logical point, including over negative origins.
+    fn pointer(&self, origin: Option<(f64, f64)>, x: i32, y: i32) -> (f64, f64) {
         let s = self.0.lock().unwrap();
-        if !s.displays.is_empty() {
-            // Gaps and letterbox bars clamp to the nearest visible display.
-            let (area, x, y, _) = s.displays.iter().map(|area| {
-                let (x, y, w, h) = area.pixels;
-                let px = (rdp_x as f64).clamp(x, x + (w - 1.0).max(0.0));
-                let py = (rdp_y as f64).clamp(y, y + (h - 1.0).max(0.0));
-                let distance = (px - rdp_x as f64).powi(2) + (py - rdp_y as f64).powi(2);
-                (area, px, py, distance)
-            }).min_by(|a, b| a.3.total_cmp(&b.3)).unwrap();
-            let (px, py, pw, ph) = area.pixels;
-            let (lx, ly, lw, lh) = area.logical;
-            return ((lx + ((x - px) * lw / pw).clamp(0.0, lw - 1.0)).floor() as i32,
-                (ly + ((y - py) * lh / ph).clamp(0.0, lh - 1.0)).floor() as i32);
+        if s.displays.is_empty() {
+            let (px, py, pw, ph) = s.content_rect.unwrap_or((0.0, 0.0, s.rdp_w, s.rdp_h));
+            let (mx, my) = match origin {
+                Some((ox, oy)) => (ox + f64::from(x) * s.logical_w / pw, oy + f64::from(y) * s.logical_h / ph),
+                None => ((f64::from(x) - px) * s.logical_w / pw, (f64::from(y) - py) * s.logical_h / ph),
+            };
+            return (mx.clamp(0.0, (s.logical_w - 1.0).max(0.0)),
+                my.clamp(0.0, (s.logical_h - 1.0).max(0.0)));
         }
-        let (x, y, w, h) = s.content_rect.unwrap_or((0.0, 0.0, s.rdp_w, s.rdp_h));
-        let mac_x = ((rdp_x as f64 - x) * s.logical_w / w)
-            .clamp(0.0, (s.logical_w - 1.0).max(0.0)) as i32;
-        let mac_y = ((rdp_y as f64 - y) * s.logical_h / h)
-            .clamp(0.0, (s.logical_h - 1.0).max(0.0)) as i32;
-        (mac_x, mac_y)
+        let project = |x: f64, y: f64, to_pixels: bool| {
+            // Gaps and letterbox bars clamp to the nearest visible display.
+            let (source, target, cx, cy, _) = s.displays.iter().map(|d| {
+                let (src, dst) = if to_pixels { (d.logical, d.pixels) } else { (d.pixels, d.logical) };
+                // A Retina display's last pixel is half a logical point from
+                // the edge. Keep that position for the next relative move.
+                let (dx, dy) = if to_pixels { (src.2 / dst.2, src.3 / dst.3) } else { (1.0, 1.0) };
+                let cx = x.clamp(src.0, src.0 + (src.2 - dx).max(0.0));
+                let cy = y.clamp(src.1, src.1 + (src.3 - dy).max(0.0));
+                (src, dst, cx, cy, (cx - x).powi(2) + (cy - y).powi(2))
+            }).min_by(|a, b| a.4.total_cmp(&b.4)).unwrap();
+            (
+                target.0 + (cx - source.0) * target.2 / source.2,
+                target.1 + (cy - source.1) * target.3 / source.3,
+            )
+        };
+        let (px, py) = origin.map_or((0.0, 0.0), |(x, y)| project(x, y, true));
+        project(px + f64::from(x), py + f64::from(y), false)
     }
 
     /// RDP pixels per macOS logical point (horizontal).
@@ -122,8 +136,7 @@ impl MouseCoordMapper {
 pub struct MacInputHandler {
     keyboard: Option<KeyboardInjector>,
     mouse: Option<MouseInjector>,
-    last_mouse_x: i32,
-    last_mouse_y: i32,
+    last_mouse: Option<(f64, f64)>,
     coord_mapper: MouseCoordMapper,
     keyboard_mappings: Arc<RwLock<KeyboardMappings>>,
     keyboard_recording: Arc<Mutex<Option<u32>>>,
@@ -152,8 +165,7 @@ impl MacInputHandler {
         Self {
             keyboard,
             mouse,
-            last_mouse_x: 0,
-            last_mouse_y: 0,
+            last_mouse: None,
             coord_mapper,
             keyboard_mappings: Arc::new(RwLock::new(KeyboardMappings::default())),
             keyboard_recording: Arc::new(Mutex::new(None)),
@@ -264,6 +276,11 @@ impl RdpServerInputHandler for MacInputHandler {
     fn release_all(&mut self) {
         self.held_keys.clear();
         self.display_keys.clear();
+        if let Some(mouse) = &mut self.mouse {
+            let (x, y) = self.last_mouse.take().unwrap_or_default();
+            mouse.set_keyboard_modifiers(self.keyboard.as_ref());
+            mouse.release_all(x.floor() as i32, y.floor() as i32);
+        }
         if let Some(keyboard) = &mut self.keyboard {
             if let Err(error) = keyboard.release_all() {
                 tracing::warn!(%error, "Failed to release keyboard input");
@@ -271,43 +288,60 @@ impl RdpServerInputHandler for MacInputHandler {
         }
     }
 
+    fn mouse_at(&mut self, event: MouseEvent, x: u16, y: u16) {
+        if !matches!(event, MouseEvent::Move { .. } | MouseEvent::VerticalScroll { .. } | MouseEvent::Scroll { .. }) {
+            self.last_mouse = Some(self.coord_mapper.pointer(None, x.into(), y.into()));
+        }
+        self.mouse(event);
+    }
+
     fn mouse(&mut self, event: MouseEvent) {
         let Some(m) = &mut self.mouse else { return };
         m.set_keyboard_modifiers(self.keyboard.as_ref());
-
+        use MouseEvent::*;
         let result = match event {
-            MouseEvent::Move { x, y } => {
-                let (mx, my) = self.coord_mapper.map(x, y);
-                self.last_mouse_x = mx;
-                self.last_mouse_y = my;
-                m.move_to(mx, my)
+            Move { x, y } => {
+                let point = self.coord_mapper.pointer(None, x.into(), y.into());
+                self.last_mouse = Some(point);
+                m.move_to(point.0.floor() as i32, point.1.floor() as i32)
             }
-            MouseEvent::LeftPressed => {
-                m.button_event(MouseButton::Left, true, self.last_mouse_x, self.last_mouse_y)
+            RelMove { x, y } => {
+                let origin = self.last_mouse.map_or_else(MouseInjector::location, Ok);
+                origin.and_then(|origin| {
+                    let point = self.coord_mapper.pointer(Some(origin), x, y);
+                    self.last_mouse = Some(point);
+                    m.move_relative(point.0.floor() as i32, point.1.floor() as i32, x, y)
+                })
             }
-            MouseEvent::LeftReleased => {
-                m.button_event(MouseButton::Left, false, self.last_mouse_x, self.last_mouse_y)
-            }
-            MouseEvent::RightPressed => {
-                m.button_event(MouseButton::Right, true, self.last_mouse_x, self.last_mouse_y)
-            }
-            MouseEvent::RightReleased => {
-                m.button_event(MouseButton::Right, false, self.last_mouse_x, self.last_mouse_y)
-            }
-            MouseEvent::MiddlePressed => {
-                m.button_event(MouseButton::Middle, true, self.last_mouse_x, self.last_mouse_y)
-            }
-            MouseEvent::MiddleReleased => {
-                m.button_event(MouseButton::Middle, false, self.last_mouse_x, self.last_mouse_y)
-            }
-            MouseEvent::VerticalScroll { value } => m.scroll(value, 0),
-            MouseEvent::Scroll { x, y } => m.scroll(
+            VerticalScroll { value } => m.scroll(value, 0),
+            Scroll { x, y } => m.scroll(
                 y.clamp(i16::MIN.into(), i16::MAX.into()) as i16,
                 x.clamp(i16::MIN.into(), i16::MAX.into()) as i16,
             ),
-            _ => {
-                tracing::trace!(?event, "Unhandled mouse event");
-                Ok(())
+            button => {
+                let (button, pressed) = match button {
+                    LeftPressed => (MouseButton::Left, true),
+                    LeftReleased => (MouseButton::Left, false),
+                    RightPressed => (MouseButton::Right, true),
+                    RightReleased => (MouseButton::Right, false),
+                    MiddlePressed => (MouseButton::Middle, true),
+                    MiddleReleased => (MouseButton::Middle, false),
+                    Button4Pressed => (MouseButton::Button4, true),
+                    Button4Released => (MouseButton::Button4, false),
+                    Button5Pressed => (MouseButton::Button5, true),
+                    Button5Released => (MouseButton::Button5, false),
+                    _ => unreachable!(),
+                };
+                // A relative click can arrive before the first move, while the
+                // host pointer is still on a display outside the selection.
+                let point = self.last_mouse.map_or_else(
+                    || MouseInjector::location().map(|p| self.coord_mapper.pointer(Some(p), 0, 0)),
+                    Ok,
+                );
+                point.and_then(|(x, y)| {
+                    self.last_mouse = Some((x, y));
+                    m.button_event(button, pressed, x.floor() as i32, y.floor() as i32)
+                })
             }
         };
 
@@ -325,7 +359,7 @@ mod tests {
     fn display_shortcut_switches_without_native_input_and_ignores_key_repeat() {
         let (target, mut changes) = tokio::sync::watch::channel(macrdp_capture::DisplayTarget::Primary);
         let mut input = MacInputHandler {
-            keyboard: None, mouse: None, last_mouse_x: 0, last_mouse_y: 0,
+            keyboard: None, mouse: None, last_mouse: None,
             coord_mapper: MouseCoordMapper::new(1920, 1080, 1920, 1080),
             keyboard_mappings: Arc::new(RwLock::new(KeyboardMappings::default())),
             keyboard_recording: Arc::new(Mutex::new(None)), recording_session: None,
@@ -367,14 +401,25 @@ mod tests {
         assert_eq!(mapper.map(2880, 1080), (960, 640));
         assert_eq!(mapper.map(960, 1041), (-960, 601));
         assert_eq!(mapper.map(1919, 1580), (-1, 1140));
+        assert_eq!(mapper.pointer(Some((2.0, 500.0)), -8, 1), (-6.0, 501.0));
         assert_eq!(mapper.map(0, 0), (-1920, 61)); // gap clamps to the left display
         // Switching to a portrait display above the primary, with Retina scaling and bars.
         mapper.update_displays(&[DisplayGeometry {
             pixels: (1200.0, 0.0, 1440.0, 2160.0), logical: (100.0, -1080.0, 720.0, 1080.0),
         }]);
         assert_eq!(mapper.map(1920, 1080), (460, -540));
+        let first = mapper.pointer(Some((460.0, -540.0)), 1, -1);
+        assert_eq!(mapper.pointer(Some(first), 1, -1), (461.0, -541.0));
+        assert_eq!(mapper.pointer(Some(first), i32::MIN, i32::MAX), (100.0, -0.5));
         assert_eq!(mapper.map(3839, 2159), (819, -1));
         assert_eq!(mapper.scale(), 2.0);
+
+        mapper.update_displays(&[
+            DisplayGeometry { pixels: (0.0, 0.0, 1920.0, 1080.0), logical: (-960.0, 0.0, 960.0, 540.0) },
+            DisplayGeometry { pixels: (1920.0, 0.0, 1920.0, 1080.0), logical: (0.0, 0.0, 960.0, 540.0) },
+        ]);
+        let last_pixel = mapper.pointer(Some((-1.0, 50.0)), 1, 0);
+        assert_eq!(mapper.pointer(Some(last_pixel), 1, 0), (0.0, 50.0));
     }
 
     #[test]
@@ -390,7 +435,7 @@ mod tests {
         let recording = Arc::new(Mutex::new(Some(7)));
         // No native injectors are needed to capture input, and no events are posted.
         let mut input = MacInputHandler {
-            keyboard: None, mouse: None, last_mouse_x: 0, last_mouse_y: 0,
+            keyboard: None, mouse: None, last_mouse: None,
             coord_mapper: MouseCoordMapper::new(1920, 1080, 1920, 1080),
             keyboard_mappings: Arc::new(RwLock::new(KeyboardMappings::default())),
             keyboard_recording: Arc::clone(&recording), recording_session: None,
