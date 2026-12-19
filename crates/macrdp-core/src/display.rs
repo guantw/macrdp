@@ -1181,7 +1181,6 @@ impl MacDisplayUpdates {
         {
             let mut st = self.gfx_state.lock().unwrap();
             st.last_encode_ms = 0.0; // zero encode time
-            st.last_frame_bytes = total_bytes as u32;
         }
         // Keep the idle-IDR cache current so a keepalive IDR re-encodes this content,
         // not the frame from before these dirty rects.
@@ -1326,7 +1325,6 @@ impl MacDisplayUpdates {
                                 let mut st = self.gfx_state.lock().unwrap();
                                 st.record_encode_duration(encode_ms);
                                 st.last_encode_ms = encode_ms;
-                                st.last_frame_bytes = total_bytes as u32;
                             }
                             self.bitrate_ctrl.record_frame(FrameStats {
                                 encode_ms,
@@ -1396,7 +1394,6 @@ impl MacDisplayUpdates {
                             let mut st = self.gfx_state.lock().unwrap();
                             st.record_encode_duration(encode_ms);
                             st.last_encode_ms = encode_ms;
-                            st.last_frame_bytes = encoded.data.len() as u32;
                         }
                         self.bitrate_ctrl.record_frame(FrameStats {
                             encode_ms,

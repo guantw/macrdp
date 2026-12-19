@@ -257,9 +257,11 @@ pub struct GfxState {
     pub last_frame_bytes: u32,
     /// Total bytes sent
     pub total_bytes_sent: u64,
+    bytes_since_sample: u64,
     /// Completed display frame writes per second in the latest metrics interval.
     /// Includes GFX and bitmap frames, excludes pointer updates.
     pub output_fps: u32,
+    pub output_bitrate_kbps: u64,
     frames_since_sample: u32,
     fps_sample_at: std::time::Instant,
     /// Time of first frame sent
@@ -321,7 +323,9 @@ impl GfxState {
             encodes_since_sample: 0,
             last_frame_bytes: 0,
             total_bytes_sent: 0,
+            bytes_since_sample: 0,
             output_fps: 0,
+            output_bitrate_kbps: 0,
             frames_since_sample: 0,
             fps_sample_at: std::time::Instant::now(),
             start_time: None,
@@ -374,6 +378,8 @@ impl GfxState {
     /// Called only after all bytes of a display frame have been written successfully.
     pub fn record_frame_sent(&mut self) {
         self.frames_since_sample += 1;
+        self.total_bytes_sent += u64::from(self.last_frame_bytes);
+        self.bytes_since_sample += u64::from(self.last_frame_bytes);
     }
 
     pub fn record_encode_duration(&mut self, ms: f64) {
@@ -393,7 +399,9 @@ impl GfxState {
     pub fn sample_output_fps(&mut self, now: std::time::Instant) -> u32 {
         let elapsed = now.duration_since(self.fps_sample_at).as_secs_f64();
         self.output_fps = (self.frames_since_sample as f64 / elapsed).round() as u32;
+        self.output_bitrate_kbps = (self.bytes_since_sample as f64 * 8.0 / (elapsed * 1000.0)) as u64;
         self.frames_since_sample = 0;
+        self.bytes_since_sample = 0;
         self.fps_sample_at = now;
         self.output_fps
     }
@@ -403,7 +411,6 @@ impl GfxState {
         if !self.acks_suspended {
             self.pending_acks += 1;
         }
-        self.total_bytes_sent += self.last_frame_bytes as u64;
         if self.start_time.is_none() {
             self.start_time = Some(std::time::Instant::now());
         }
@@ -513,6 +520,7 @@ impl GfxState {
         // The metrics ticker spans connections. Keep its unfinished sampling window
         // so a reconnect neither loses sent frames nor shortens the denominator.
         fresh.frames_since_sample = self.frames_since_sample;
+        fresh.bytes_since_sample = self.bytes_since_sample;
         fresh.fps_sample_at = self.fps_sample_at;
         fresh.encode_ms_since_sample = self.encode_ms_since_sample;
         fresh.encodes_since_sample = self.encodes_since_sample;
@@ -1252,6 +1260,7 @@ mod tests {
         assert_eq!(s.frame_id, 1);
         assert!(s.surface_created);
         assert_eq!(s.last_frame_bytes, 70_000);
+        s.record_frame_sent();
         assert_eq!(s.total_bytes_sent, 70_000);
 
         // Second frame: no surface setup, single segment.
@@ -1260,6 +1269,7 @@ mod tests {
         assert_eq!(&data[..2], &[ZGFX_SINGLE, ZGFX_UNCOMPRESSED]);
         assert_eq!(decode_all(&data[2..]).len(), 3);
         assert_eq!(s.last_frame_bytes, 3);
+        s.record_frame_sent();
         assert_eq!(s.total_bytes_sent, 70_003);
 
         // Count the auxiliary payload only when it is included in the frame PDU.
@@ -1290,6 +1300,7 @@ mod tests {
                 3
             };
             assert_eq!(s.last_frame_bytes, payload_bytes);
+            s.record_frame_sent();
             assert_eq!(s.total_bytes_sent - previous_total, u64::from(payload_bytes));
         }
     }
@@ -1342,10 +1353,14 @@ mod tests {
         s.next_frame_id();
         assert_eq!(s.sample_output_fps(start + std::time::Duration::from_secs(3)), 0);
 
+        s.last_frame_bytes = 2000;
         s.record_frame_sent();
         s.reset_session();
+        s.last_frame_bytes = 500;
         s.record_frame_sent();
         assert_eq!(s.sample_output_fps(start + std::time::Duration::from_secs(4)), 2);
+        assert_eq!(s.output_bitrate_kbps, 20);
+        assert_eq!(s.total_bytes_sent, 500);
         assert_eq!(s.sample_output_fps(start + std::time::Duration::from_secs(5)), 0);
     }
 

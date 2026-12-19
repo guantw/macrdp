@@ -119,7 +119,7 @@ impl ServerHandle {
         let gfx = self.gfx_state.lock().unwrap();
         Metrics {
             fps: gfx.output_fps,
-            bitrate_kbps: 0,
+            bitrate_kbps: gfx.output_bitrate_kbps,
             rtt_ms: gfx.rtt_ewma_ms,
             bytes_sent: gfx.total_bytes_sent,
             timestamp: std::time::SystemTime::now()
@@ -481,20 +481,20 @@ async fn start_server_inner(
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
         // Tokio's first tick is immediate; allow a full sampling interval first.
         interval.tick().await;
-        let mut prev_bytes_sent: u64 = 0;
         loop {
             interval.tick().await;
             if metrics_stopped.load(Ordering::Relaxed) {
                 handler_for_metrics.on_metrics(Metrics::default());
                 break;
             }
-            let (fps, rtt_ms, net_ms, bytes_sent, encode_ms, avg_encode_ms, last_frame_bytes, network_quality, pending_acks) = {
+            let (fps, rtt_ms, net_ms, bytes_sent, bitrate_kbps, encode_ms, avg_encode_ms, last_frame_bytes, network_quality, pending_acks) = {
                 let mut gfx = metrics_gfx.lock().unwrap();
                 (
                     gfx.sample_output_fps(Instant::now()),
                     gfx.rtt_ewma_ms,
                     gfx.tcp_rtt_ms(),
                     gfx.total_bytes_sent,
+                    gfx.output_bitrate_kbps,
                     gfx.last_encode_ms,
                     gfx.sample_encode_ms(),
                     gfx.last_frame_bytes,
@@ -502,9 +502,6 @@ async fn start_server_inner(
                     gfx.pending_acks,
                 )
             };
-            let delta_bytes = bytes_sent.saturating_sub(prev_bytes_sent);
-            prev_bytes_sent = bytes_sent;
-            let bitrate_kbps = delta_bytes * 8 / 1000;
             let timestamp = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()

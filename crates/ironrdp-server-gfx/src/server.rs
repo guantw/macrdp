@@ -685,7 +685,7 @@ impl RdpServer {
         }
 
         let is_bitmap = matches!(&update, DisplayUpdate::Bitmap(_));
-        let mut wrote_frame = false;
+        let mut written = 0u64;
         let mut encoder_iter = encoder.update(update);
         loop {
             let Some(fragmenter) = encoder_iter.next().await else {
@@ -702,12 +702,14 @@ impl RdpServer {
                     .write_all(&buffer[..len])
                     .await
                     .context("failed to write display update")?;
-                wrote_frame = true;
+                written += len as u64;
             }
         }
 
-        if is_bitmap && wrote_frame {
-            gfx_state.lock().unwrap().record_frame_sent();
+        if is_bitmap && written != 0 {
+            let mut state = gfx_state.lock().unwrap();
+            state.last_frame_bytes = written as u32;
+            state.record_frame_sent();
         }
 
         Ok((RunState::Continue, encoder))
@@ -1659,6 +1661,7 @@ mod tests {
                 ).await;
                 assert_eq!(result.is_err(), fail);
                 assert_eq!(writer.bytes > 0, !fail);
+                assert_eq!(state.lock().unwrap().total_bytes_sent > 0, !fail && !is_pointer);
                 assert_eq!(
                     state.lock().unwrap().sample_output_fps(start + Duration::from_secs(1)),
                     u32::from(!fail && !is_pointer),
