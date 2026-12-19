@@ -43,6 +43,20 @@ jobs:
           cache: npm
           cache-dependency-path: macrdp-ui/package-lock.json
 
+      - name: Check app and release versions
+        working-directory: macrdp-ui
+        run: |
+          version=$(node -p 'require("./src-tauri/tauri.conf.json").version')
+          cargo_version=$(cargo metadata --manifest-path src-tauri/Cargo.toml --no-deps --format-version 1 | node -p 'JSON.parse(require("fs").readFileSync(0, "utf8")).packages[0].version')
+          if [[ "$version" != "$cargo_version" || "$version" != "$(node -p 'require("./package.json").version')" ]]; then
+            echo "::error::Tauri, Cargo and npm versions must match"
+            exit 1
+          fi
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::Expected release tag v$version"
+            exit 1
+          fi
+
       - name: Install frontend dependencies
         run: npm --prefix macrdp-ui ci
 
