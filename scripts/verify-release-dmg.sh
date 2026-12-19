@@ -31,8 +31,8 @@ plist="$app/Contents/Info.plist"
 version=$(node -p 'require("./macrdp-ui/src-tauri/tauri.conf.json").version')
 test "$(plutil -extract CFBundleShortVersionString raw "$plist")" = "$version"
 test "$(plutil -extract LSUIElement raw "$plist")" = true
-test "$(lipo -archs "$app/Contents/MacOS/macrdp-ui")" = arm64
-lipo -verify_arch arm64 "$driver/Contents/MacOS/macrdpMicrophone"
+test "$(lipo "$app/Contents/MacOS/macrdp-ui" -archs)" = arm64
+lipo "$driver/Contents/MacOS/macrdpMicrophone" -verify_arch arm64
 
 mkdir "$output"
 name="macrdp-$version-arm64.dmg"
