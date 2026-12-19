@@ -24,6 +24,7 @@
 # Rust
 # TLS certificates (generated at runtime)
 Cargo.lock
+!/macrdp-ui/src-tauri/Cargo.lock
 config.toml
 docs/superpowers/
 tls/

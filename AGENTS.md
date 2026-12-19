@@ -34,7 +34,7 @@ Tauri 打包会通过 `beforeBuildCommand` 自动执行前端构建。
 - `make check` 把输出传给 `tail -1`，会掩盖前序构建命令的失败状态，最后的“全部通过”不能作为验证依据。需要使用上表中的实际命令及其退出状态。
 - `macrdp-ui/build.sh` 会隐藏部分错误并尝试回退，不能以脚本结束或已有 `.app` 存在判断本次打包成功。
 - Makefile、`build-cli.sh` 和 npm 的 `tauri:build`/`tauri:install` 脚本仍包含固定的产物路径；外置 Cargo 目标目录时不能直接套用这些路径。`tauri:install` 还会复制应用到 `/Applications`，不是单纯的构建检查。
-- `.gitignore` 当前忽略 Cargo lockfiles。`--locked`/`--offline` 仅适用于已经有对应 lockfile 和依赖缓存的环境，不是全新 checkout 的通用构建参数。
+- Tauri GUI 的 `macrdp-ui/src-tauri/Cargo.lock` 纳入版本控制，发布时使用 `--locked`。更新 Tauri 或插件时，一并核对 `macrdp-ui/package-lock.json` 中对应前端包的主次版本。其他 workspace 的 Cargo.lock 仍默认忽略，`--offline` 需要已有依赖缓存。
 
 ## 测试与验证位置
 
