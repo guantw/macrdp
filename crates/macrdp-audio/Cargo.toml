@@ -16,4 +16,5 @@ socket2 = "0.6"
 cc = "1"
 
 [dev-dependencies]
+ironrdp-rdpsnd = { version = "0.12", features = ["__test"] }
 approx = "0.5"

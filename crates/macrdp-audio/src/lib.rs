@@ -1,3 +1,4 @@
+mod adpcm;
 pub mod converter;
 mod microphone;
 pub use microphone::run_microphone_helper;
@@ -10,7 +11,7 @@ use ironrdp_server::{ServerEvent, SoundServerFactory, ServerEventSender};
 use macrdp_capture::AudioFrame;
 use tokio::sync::mpsc;
 
-/// Emit 20 ms of PCM per wave.
+/// Emit one whole negotiated block or 20 ms of PCM per wave.
 async fn audio_loop(
     mut audio_rx: mpsc::Receiver<AudioFrame>,
     event_sender: tokio::sync::mpsc::UnboundedSender<ServerEvent>,
@@ -18,9 +19,14 @@ async fn audio_loop(
 ) {
     let channels = format.n_channels;
     let sample_rate = format.n_samples_per_sec;
-    let block_frames = (sample_rate as usize / 50).max(1);
+    let block_frames = if format.format == WaveFormat::ADPCM {
+        usize::from(adpcm::frames_per_block(format.n_block_align))
+    } else {
+        (sample_rate as usize / 50).max(1)
+    };
     let frame_size_interleaved = block_frames * usize::from(channels);
     let mut samples = Vec::new();
+    let mut pcm = Vec::with_capacity(frame_size_interleaved);
     let mut packet_ms = 0;
     // Keep the fractional sample across capture callbacks (e.g. 48 kHz to 44.1 kHz).
     let mut phase = 0u32;
@@ -77,7 +83,13 @@ async fn audio_loop(
         let packets = samples.chunks_exact(frame_size_interleaved);
         let consumed = samples.len() - packets.remainder().len();
         for (i, chunk) in packets.enumerate() {
-            let wave_data = converter::AudioConverter::float32_to_s16le(chunk);
+            let wave_data = if format.format == WaveFormat::ADPCM {
+                pcm.clear();
+                pcm.extend(chunk.iter().map(|s| (s.clamp(-1., 1.) * 32767.) as i16));
+                adpcm::encode_stereo(&pcm)
+            } else {
+                converter::AudioConverter::float32_to_s16le(chunk)
+            };
             let wave = ServerEvent::AudioWave {
                 data: wave_data, timestamp: packet_ms as u32, ready: std::time::Instant::now(),
             };
@@ -115,6 +127,9 @@ impl fmt::Debug for MacAudioHandler {
 impl MacAudioHandler {
     pub fn new(sample_rate: u32, channels: u16) -> Self {
         let mut formats = Vec::new();
+        if (sample_rate, channels) == (48_000, 2) {
+            formats.extend([512, 1024].map(adpcm::stereo_48k));
+        }
         formats.push(AudioFormat {
             format: WaveFormat::PCM,
             n_channels: channels,
@@ -247,6 +262,48 @@ mod tests {
         assert!(matches!(output.recv().await,
             Some(ServerEvent::AudioWave { timestamp: 380, .. })));
         assert!(output.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn negotiated_blocks_keep_client_indices_and_partial_capture_timestamps() {
+        use ironrdp_rdpsnd::pdu::{AudioFormatFlags, ClientAudioFormatPdu, Version};
+        let shared = new_shared_audio_tx();
+        let mut factory = MacAudioFactory::new(shared.clone(), 48_000, 2);
+        let (tx, mut events) = mpsc::unbounded_channel();
+        factory.set_sender(tx);
+        let mut client = ClientAudioFormatPdu {
+            version: Version::V8, flags: AudioFormatFlags::empty(), volume_left: 0, volume_right: 0,
+            pitch: 0, dgram_port: 0,
+            formats: vec![pcm_48k_stereo(), adpcm::stereo_48k(1024), adpcm::stereo_48k(512)],
+        };
+        let mut backend = factory.build_backend();
+        let negotiate = |backend: &mut dyn RdpsndServerHandler, client: &ClientAudioFormatPdu| {
+            let choices = ironrdp_rdpsnd::server::negotiate_formats(backend.get_formats(), &client.formats);
+            backend.choose_format(&choices).cloned().unwrap()
+        };
+        let selected = negotiate(&mut *backend, &client);
+        assert_eq!(selected.wformat_no(), 2);
+        backend.start(&selected).unwrap();
+        let capture = shared.lock().unwrap().clone().unwrap();
+        for (count, timestamp_ms) in [(480, 100), (520, 110)] {
+            capture.send(AudioFrame {
+                data: [1., -1.].repeat(count), channels: 2, sample_rate: 48_000,
+                num_samples: count, timestamp_ms,
+            }).await.unwrap();
+        }
+        for expected in [100, 110] {
+            let ServerEvent::AudioWave { data, timestamp, .. } = events.recv().await.unwrap()
+                else { panic!("expected an audio block") };
+            assert_eq!((timestamp, data.len()), (expected, 512));
+            assert_eq!(&data[6..14], &[255, 127, 1, 128, 255, 127, 1, 128]);
+            assert!(data[14..].iter().all(|b| *b == 0));
+        }
+        backend.stop();
+        // Same tag and block length, incompatible predictor table.
+        client.formats[2].data.as_mut().unwrap()[4] ^= 1;
+        assert_eq!(negotiate(&mut *factory.build_backend(), &client).wformat_no(), 1);
+        client.formats.remove(1);
+        assert_eq!(negotiate(&mut *factory.build_backend(), &client).wformat_no(), 0);
     }
 
     #[test]
