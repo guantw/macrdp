@@ -65,21 +65,12 @@ clean-ui:
 
 # === 发布 ===
 
-BUNDLE_ID := com.macrdp.app
-SIGN_IDENTITY := macrdp-dev
-APP_BUNDLE := macrdp-ui/src-tauri/target/release/bundle/macos/macrdp.app
-
-# Tauri 自动签名：设置此环境变量后 tauri build 会自动 codesign
-export APPLE_SIGNING_IDENTITY := $(SIGN_IDENTITY)
-
-# 预检签名证书：确保 Keychain 已解锁且证书可读
+SIGN_IDENTITY ?= $(or $(APPLE_SIGNING_IDENTITY),macrdp-dev)
+UI_TARGET := $(or $(CARGO_TARGET_DIR),macrdp-ui/src-tauri/target)
+release release-fast check-sign: export APPLE_SIGNING_IDENTITY := $(SIGN_IDENTITY)
+.PHONY: check-sign
 check-sign:
-	@echo "检查签名证书 $(SIGN_IDENTITY) ..."
-	@security find-identity -v -p codesigning | grep -q "$(SIGN_IDENTITY)" \
-		|| (echo "错误: 未找到签名证书 $(SIGN_IDENTITY)"; exit 1)
-	@echo "尝试读取证书私钥（可能弹出密码输入框）..."
-	@security unlock-keychain login.keychain 2>/dev/null || true
-	@echo "签名证书就绪."
+	@macrdp-ui/build.sh --check-sign
 
 # 完整发布：全优化编译 + 自动签名 + 打包 dmg
 release: check-sign
@@ -87,7 +78,7 @@ release: check-sign
 	cd macrdp-ui && MACRDP_CLI_PROFILE=release npm run tauri -- build
 	@echo ""
 	@echo "=== 构建完成 ==="
-	@ls -lh macrdp-ui/src-tauri/target/release/bundle/dmg/*.dmg
+	@ls -lh "$(UI_TARGET)"/release/bundle/dmg/*.dmg
 
 # 快速发布：关闭优化 + 自动签名 + 打包 dmg
 release-fast: check-sign
@@ -95,7 +86,7 @@ release-fast: check-sign
 	cd macrdp-ui && MACRDP_CLI_PROFILE=debug npm run tauri -- build
 	@echo ""
 	@echo "=== 构建完成 ==="
-	@ls -lh macrdp-ui/src-tauri/target/release/bundle/dmg/*.dmg
+	@ls -lh "$(UI_TARGET)"/release/bundle/dmg/*.dmg
 
 # === 全局 ===
 

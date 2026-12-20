@@ -361,8 +361,8 @@ pub fn show_main_window(app: tauri::AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub async fn open_system_preferences(pane: String) -> Result<(), String> {
-    crate::permissions::open_system_preferences(&pane)
+pub async fn open_system_preferences(app: tauri::AppHandle, pane: String) -> Result<(), String> {
+    crate::permissions::open_system_preferences(&app, &pane)
 }
 
 #[tauri::command]

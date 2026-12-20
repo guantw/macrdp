@@ -11,6 +11,7 @@ edition = "2021"
 description = "macrdp GUI — Tauri v2 desktop application"
 
 [build-dependencies]
+cc = "1"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]

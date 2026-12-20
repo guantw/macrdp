@@ -7,9 +7,9 @@
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
-    "tauri": "tauri",
-    "tauri:build": "tauri build --bundles app && codesign --force --sign macrdp-dev --identifier com.macrdp.app src-tauri/target/release/bundle/macos/macrdp.app",
-    "tauri:install": "npm run tauri:build && cp -R src-tauri/target/release/bundle/macos/macrdp.app /Applications/macrdp.app"
+    "tauri": "./build.sh tauri",
+    "tauri:build": "./build.sh",
+    "tauri:install": "./build.sh --install"
   },
   "dependencies": {
     "@base-ui/react": "^1.4.1",

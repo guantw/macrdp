@@ -1,19 +1,19 @@
-/// Open the macOS System Preferences to a specific privacy pane.
-///
-/// Supported pane names:
-/// - `"screen_recording"` / `"screen_capture"` — Privacy > Screen Recording
-/// - `"accessibility"` — Privacy > Accessibility
-pub fn open_system_preferences(pane: &str) -> Result<(), String> {
-    let url = match pane {
-        "screen_recording" | "screen_capture" => {
-            "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
-        }
-        "accessibility" => {
-            "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
-        }
+extern "C" {
+    fn macrdp_show_permission_panel(screen_capture: bool);
+}
+
+pub fn open_system_preferences(app: &tauri::AppHandle, pane: &str) -> Result<(), String> {
+    let (url, screen_capture) = match pane {
+        "screen_recording" | "screen_capture" => (
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
+            true,
+        ),
+        "accessibility" => (
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+            false,
+        ),
         _ => return Err(format!("Unknown preferences pane: {pane}")),
     };
-
     let status = std::process::Command::new("/usr/bin/open")
         .arg(url)
         .status()
@@ -22,7 +22,9 @@ pub fn open_system_preferences(pane: &str) -> Result<(), String> {
         return Err(format!("Failed to open System Preferences: {status}"));
     }
 
-    Ok(())
+    // AppKit owns the floating drag source. Opening Settings never grants access.
+    app.run_on_main_thread(move || unsafe { macrdp_show_permission_panel(screen_capture) })
+        .map_err(|e| e.to_string())
 }
 
 /// Select the running bundle, even when another copy has the same bundle ID.

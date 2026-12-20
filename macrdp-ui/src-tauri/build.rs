@@ -1,4 +1,11 @@
 fn main() {
+    println!("cargo:rerun-if-changed=src/permission_panel.m");
+    cc::Build::new()
+        .file("src/permission_panel.m")
+        .flag("-fobjc-arc")
+        .compile("macrdp_appkit");
+    println!("cargo:rustc-link-lib=framework=AppKit");
+
     let sources = "../../crates/macrdp-audio/driver";
     println!("cargo:rerun-if-changed={sources}");
     println!("cargo:rerun-if-env-changed=APPLE_SIGNING_IDENTITY");

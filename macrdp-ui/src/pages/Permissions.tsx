@@ -76,11 +76,11 @@ function Permissions({ permissions, onRefresh }: PermissionsProps) {
           系统开关已打开，仍无法录屏或控制？
         </summary>
         <div className="space-y-2 px-3 pb-3 pl-8 leading-relaxed text-text-secondary">
-          <p>更新后，系统可能仍保留旧版 macrdp 的授权。重新授权可能中断远控，请在 Mac 本机操作。</p>
+          <p>若系统提示重新打开应用，请先按提示操作。仍未授权时，系统可能保留了旧版记录。重新授权可能中断远控，请在 Mac 本机操作。</p>
           <ol className="list-decimal space-y-1 pl-4">
-            <li>打开有问题的那项系统设置。若列表中已有 macrdp，选中后点“−”移除。</li>
+            <li>点击对应的“打开系统设置”。若 macrdp 的开关已打开但仍无效，选中旧条目并点“−”移除。</li>
             <li>
-              将访达中选中的 macrdp 拖入权限列表，也可以点“+”添加。
+              从浮窗将 macrdp 拖入权限列表。若无法拖入，点“+”添加当前应用。
               <div className="mt-2 mb-2">
                 <Button
                   size="xs"
@@ -97,7 +97,7 @@ function Permissions({ permissions, onRefresh }: PermissionsProps) {
                 </Button>
               </div>
             </li>
-            <li>打开 macrdp 的开关，返回这里重新检测。若系统提示退出并重新打开，请按提示操作。</li>
+            <li>打开 macrdp 的开关，返回这里会自动检测。</li>
           </ol>
         </div>
       </details>
