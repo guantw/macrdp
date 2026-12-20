@@ -662,6 +662,8 @@ fn run_server_thread(args: ServerThreadArgs) -> bool {
             .build();
 
         server.set_gfx_state(Arc::clone(&args.gfx_state));
+        server.set_udp_enabled(args.config.transport != crate::TransportMode::Tcp);
+        server.set_prefer_udp(args.config.transport == crate::TransportMode::PreferUdp);
 
         let credentials = resolve_credentials(args.config.username.zip(args.config.password));
         tracing::info!(username = %credentials.username, "Authentication configured");

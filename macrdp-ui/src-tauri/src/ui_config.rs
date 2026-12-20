@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 pub struct UiConfig {
     // ── Server ──────────────────────────────────────────────
     pub port: u16,
+    #[serde(alias = "udp_enabled", deserialize_with = "macrdp_core::TransportMode::read")]
+    pub transport: macrdp_core::TransportMode,
     pub frame_rate: u32,
     pub bitrate_mbps: u32,
     pub encoder: String,
@@ -43,6 +45,7 @@ impl Default for UiConfig {
     fn default() -> Self {
         Self {
             port: 3389,
+            transport: macrdp_core::TransportMode::Auto,
             frame_rate: 60,
             bitrate_mbps: 50,
             encoder: "auto".to_string(),
@@ -158,6 +161,12 @@ impl UiConfig {
                     .ok_or("chroma_mode must be a string")?
                     .to_string();
             }
+            "transport" | "udp_enabled" => {
+                let mode = macrdp_core::TransportMode::read(value).map_err(|e| e.to_string())?;
+                let changed = self.transport != mode;
+                self.transport = mode;
+                return Ok(changed);
+            }
             "bind_address" => {
                 let address = value.as_str().ok_or("bind_address must be a string")?.trim();
                 let address = if address.is_empty() { "0.0.0.0" } else { address };
@@ -234,6 +243,7 @@ impl UiConfig {
     pub fn to_server_config(&self) -> macrdp_core::ServerConfig {
         macrdp_core::ServerConfig {
             port: self.port,
+            transport: self.transport,
             bind_address: self.bind_address.clone(),
             frame_rate: self.frame_rate,
             width: 0,  // auto-detect
@@ -270,6 +280,16 @@ impl UiConfig {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn legacy_tcp_only_survives_until_the_user_changes_transport() {
+        use macrdp_core::TransportMode;
+        let mut config: UiConfig = toml::from_str("udp_enabled = false").unwrap();
+        assert_eq!(config.to_server_config().transport, TransportMode::Tcp);
+        assert!(config.set_field("transport", &json!("prefer_udp")).unwrap());
+        let restored: UiConfig = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+        assert_eq!(restored.to_server_config().transport, TransportMode::PreferUdp);
+    }
 
     #[test]
     fn starting_rdp_on_launch_is_opt_in_and_survives_relaunch() {

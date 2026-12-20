@@ -53,11 +53,36 @@ impl Default for ClipboardConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransportMode {
+    #[default]
+    Auto,
+    Tcp,
+    PreferUdp,
+}
+
+impl TransportMode {
+    /// Accept the original udp_enabled boolean when loading an existing file.
+    pub fn read<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Setting { Mode(TransportMode), Enabled(bool) }
+        Ok(match Setting::deserialize(input)? {
+            Setting::Mode(mode) => mode,
+            Setting::Enabled(true) => Self::Auto,
+            Setting::Enabled(false) => Self::Tcp,
+        })
+    }
+}
+
 /// Server configuration (loaded from TOML, shared between CLI and UI)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ServerConfig {
     pub port: u16,
+    #[serde(alias = "udp_enabled", deserialize_with = "TransportMode::read")]
+    pub transport: TransportMode,
     pub bind_address: String,
     pub frame_rate: u32,
     /// Resolution width (0 = auto-detect from display)
@@ -112,6 +137,7 @@ impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             port: 3389,
+            transport: TransportMode::Auto,
             bind_address: "0.0.0.0".into(),
             frame_rate: 60,
             width: 0,

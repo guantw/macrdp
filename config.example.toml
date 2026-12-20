@@ -9,6 +9,9 @@
 # Options: any valid port number (1024-65535 recommended)
 port = 13389
 
+# Graphics transport: auto, tcp, or prefer_udp. Audio stays on TCP.
+transport = "auto"
+
 # ─── Authentication ────────────────────────────────────────────────────────────
 
 # RDP login credentials (NLA/Hybrid/CredSSP)

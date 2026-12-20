@@ -30,6 +30,11 @@ const categories = [
 type CategoryId = (typeof categories)[number]["id"];
 
 const selectItems = {
+  transport: [
+    { value: "auto", label: "自动选择" },
+    { value: "tcp", label: "仅 TCP" },
+    { value: "prefer_udp", label: "优先 UDP" },
+  ],
   encoder: [
     { value: "auto", label: "自动选择" },
     { value: "software", label: "软件编码" },
@@ -271,6 +276,23 @@ function Settings() {
                 }}
                 className="h-7 w-[120px] text-xs"
               />
+            </SettingRow>
+
+            <SettingRow label="画面传输">
+              <Select
+                items={selectItems.transport}
+                value={config.transport}
+                onValueChange={(v) => updateConfig("transport", v)}
+              >
+                <SelectTrigger className="h-7 w-[120px] text-xs" aria-label="画面传输">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {selectItems.transport.map((item) => (
+                    <SelectItem key={item.value} value={item.value}>{item.label}</SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
             </SettingRow>
 
             <SettingRow label="绑定地址">

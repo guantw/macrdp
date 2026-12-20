@@ -58,6 +58,7 @@ export interface TrafficStats {
 
 export interface UiConfig {
   port: number;
+  transport: "auto" | "tcp" | "prefer_udp";
   frame_rate: number;
   bitrate_mbps: number;
   encoder: string;
