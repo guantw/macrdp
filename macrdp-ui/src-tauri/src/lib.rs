@@ -32,6 +32,11 @@ pub fn run() {
     if log_level == "warn" {
         filter.push_str(",clipboard_files=info,clipboard_images=info");
     }
+    // A single diagnostic launch can enable media counters without turning
+    // on per-packet traces or changing the user's saved log level.
+    if std::env::var("MACRDP_PERF_LOG").as_deref() == Ok("debug") {
+        filter.push_str(",macrdp_perf=debug");
+    }
 
     // Initialize log file + tracing with log bridge layer
     let log_path = macrdp_core::init_log_file();

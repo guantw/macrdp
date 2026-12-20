@@ -461,7 +461,7 @@ impl SCStreamOutputTrait for VideoOutputHandler {
             // `is_multiple_of` needs Rust 1.87; workspace MSRV is 1.75
             #[allow(clippy::manual_is_multiple_of)]
             if n % DROP_LOG_EVERY == 0 {
-                tracing::debug!(dropped = n, "Capture slot overwritten — stale frames dropped");
+                tracing::debug!(target: "macrdp_perf", dropped = n, "Capture slot overwritten — stale frames dropped");
             }
         }
     }

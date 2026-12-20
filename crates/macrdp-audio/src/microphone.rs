@@ -42,6 +42,7 @@ enum Microphone {
 
 impl Microphone {
     fn start(rate: u32, channels: u16) -> io::Result<Self> {
+        let started = std::time::Instant::now();
         let (socket, reader) = UnixStream::pair()?;
         // Buffer up to two seconds of PCM while Core Audio publishes the device.
         // A slow helper must never block the RDP graphics and input loop.
@@ -64,7 +65,13 @@ impl Microphone {
         let log = child.stderr.take().unwrap();
         std::thread::spawn(move || {
             for line in BufReader::new(log).lines().map_while(Result::ok) {
-                tracing::info!("Remote microphone: {line}");
+                if line.starts_with("Remote input ready") {
+                    tracing::debug!(target: "macrdp_perf", "Remote microphone first PCM to ready signal {} ms, {line}", started.elapsed().as_millis());
+                } else if line.starts_with("Peak PCM before HAL") {
+                    tracing::debug!(target: "macrdp_perf", "Remote microphone: {line}");
+                } else {
+                    tracing::info!("Remote microphone: {line}");
+                }
             }
             if let Ok(status) = child.wait() {
                 if !status.success() {

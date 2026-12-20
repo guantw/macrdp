@@ -72,6 +72,7 @@ int macrdp_microphone_run(UInt32 rate, UInt16 channels) {
         if (bytes <= 0) return bytes == 0 ? 0 : 1;
         used += (size_t)bytes;
     }
+    uint64_t firstPCM = monotonicNs();
     AudioObjectID plugin = lookup(kAudioHardwarePropertyTranslateBundleIDToPlugIn, MACRDP_MIC_PLUGIN);
     if (!plugin) { fprintf(stderr, "macrdp Microphone HAL plug-in is not loaded\n"); return 1; }
     if (channelClosed(0)) return 0;
@@ -100,10 +101,13 @@ int macrdp_microphone_run(UInt32 rate, UInt16 channels) {
     if (current == previous || !current) {
         if (!setDefault(device)) goto finish;
     }
-    fprintf(stderr, "Remote input ready (%u Hz, %u channels)\n", rate, channels);
+    fprintf(stderr, "Remote input ready (%u Hz, %u channels, device setup %llu ms)\n",
+            rate, channels, (monotonicNs() - firstPCM) / 1000000ULL);
     struct pollfd input = { .fd = STDIN_FILENO, .events = POLLIN };
     uint64_t queuedUntil = 0;
     uint64_t backlogSince = 0;
+    uint64_t reportStart = monotonicNs();
+    size_t peakBuffered = 0, overBudget = 0, blocks = 0;
     bool closing = false;
     for (;;) {
         size_t frames = used / frameBytes;
@@ -128,13 +132,25 @@ int macrdp_microphone_run(UInt32 rate, UInt16 channels) {
             size_t outputFrames = frames;
             int pending = 0;
             const size_t reserve = rate / 25;
-            if (!closing && queuedUntil > now && ioctl(STDIN_FILENO, FIONREAD, &pending) == 0
-                && pending > 0 && (size_t)pending / frameBytes > reserve) {
+            // Count the current block as well as the unread socket data. Neither
+            // includes audio already handed to the virtual device.
+            size_t unread = ioctl(STDIN_FILENO, FIONREAD, &pending) == 0 && pending > 0
+                ? (size_t)pending / frameBytes : 0;
+            if (frames + unread > peakBuffered) peakBuffered = frames + unread;
+            blocks++;
+            if (frames + unread > rate / 5) overBudget++;
+            if (now - reportStart >= 5000000000ULL) {
+                fprintf(stderr, "Peak PCM before HAL %zu ms, %zu of %zu blocks over 200 ms\n",
+                        peakBuffered * 1000 / rate, overBudget, blocks);
+                peakBuffered = overBudget = blocks = 0;
+                reportStart = now;
+            }
+            if (!closing && queuedUntil > now && unread > reserve) {
                 if (!backlogSince) backlogSince = now;
                 if (now - backlogSince >= 250000000ULL) {
                     // Aim to recover the excess over five seconds, capped at
                     // 51 input frames per 50 output frames (2% faster).
-                    size_t excess = (size_t)pending / frameBytes - reserve;
+                    size_t excess = unread - reserve;
                     size_t reduction = frames * excess / (5 * rate);
                     outputFrames -= reduction < frames / 51 ? reduction : frames / 51;
                 }

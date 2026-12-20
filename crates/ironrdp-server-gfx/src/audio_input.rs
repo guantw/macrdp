@@ -135,6 +135,9 @@ struct Channel {
     recovery: Option<InputRecovery>,
     sink: Box<dyn AudioInputSink>,
     peer: Option<Socket>,
+    last_packet: Option<Instant>,
+    report_start: Instant,
+    intervals: crate::timing::Timings,
 }
 
 impl Channel {
@@ -160,6 +163,9 @@ impl DvcProcessor for InputChannel {
         c.id = Some(id);
         c.state = State::Version;
         c.recovery = None;
+        c.last_packet = None;
+        c.report_start = Instant::now();
+        c.intervals = Default::default();
         Ok(vec![Box::new(ControlPdu(vec![VERSION, 1, 0, 0, 0]))])
     }
 
@@ -254,6 +260,18 @@ impl DvcProcessor for InputChannel {
             (State::Streaming(format), DATA)
                 if !body.is_empty() && body.len() % usize::from(format.n_block_align) == 0 =>
             {
+                if tracing::enabled!(target: "macrdp_perf", tracing::Level::DEBUG) {
+                    let now = Instant::now();
+                    if let Some(last) = c.last_packet.replace(now) {
+                        c.intervals.add(now.duration_since(last));
+                    } else {
+                        tracing::debug!(target: "macrdp_perf", "Microphone channel open to first PCM {} ms", c.report_start.elapsed().as_millis());
+                    }
+                    if now.duration_since(c.report_start) >= Duration::from_secs(5) {
+                        tracing::debug!(target: "macrdp_perf", "Microphone receive interval p50/p95/max {}", c.intervals.report());
+                        c.report_start = now;
+                    }
+                }
                 // Silence is valid. Let TCP detect a lost peer even when the desktop is idle.
                 if let Some(peer) = c.peer.take() {
                     let result = peer.keepalive().and_then(|already_enabled| {
@@ -341,6 +359,9 @@ impl AudioInputDvc {
             })
             .collect();
         let input = InputChannel(Arc::new(Mutex::new(Channel {
+            last_packet: None,
+            report_start: Instant::now(),
+            intervals: Default::default(),
             id: None,
             state: State::Closed,
             formats,
