@@ -15,7 +15,6 @@ members = [
 [patch.crates-io]
 ironrdp-rdpeudp = { path = "crates/ironrdp-rdpeudp" }
 ironrdp-server = { path = "crates/ironrdp-server-gfx" }
-ironrdp-acceptor = { path = "crates/ironrdp-acceptor-patched" }
 
 [workspace.package]
 edition = "2021"

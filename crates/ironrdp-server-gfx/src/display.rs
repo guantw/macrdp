@@ -34,6 +34,8 @@ pub enum DisplayUpdate {
 /// H.264 encoded frame for GFX pipeline
 #[derive(Debug, Clone)]
 pub struct GfxFrameUpdate {
+    /// Capture presentation time in host milliseconds. Zero for cached frames.
+    pub capture_ms: u64,
     /// H.264 NAL units (Annex B format).
     /// In AVC420 mode: complete frame. In AVC444 mode: Main View (stream1).
     pub h264_data: Bytes,
@@ -67,6 +69,8 @@ pub struct UncompressedRect {
 /// GFX uncompressed frame update — sends raw pixels for small dirty regions
 #[derive(Debug, Clone)]
 pub struct GfxUncompressedUpdate {
+    /// Capture presentation time in host milliseconds. Zero for cached frames.
+    pub capture_ms: u64,
     pub rects: Vec<UncompressedRect>,
     /// Surface width (for first-frame setup)
     pub width: u16,

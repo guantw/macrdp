@@ -1079,6 +1079,7 @@ impl MacDisplayUpdates {
                 }
                 self.cache_unsent = false;
                 Ok(Some(DisplayUpdate::GfxFrame(GfxFrameUpdate {
+                    capture_ms: 0,
                     h264_data: encoded.data,
                     width: vis_w,
                     height: vis_h,
@@ -1224,6 +1225,7 @@ impl MacDisplayUpdates {
             "Display: sending GFX uncompressed dirty rects"
         );
         Some(DisplayUpdate::GfxUncompressed(GfxUncompressedUpdate {
+            capture_ms: frame.timestamp_us / 1000,
             rects,
             width: frame.width as u16,
             height: frame.height as u16,
@@ -1371,6 +1373,7 @@ impl MacDisplayUpdates {
                                 self.last_idr_time = Instant::now();
                             }
                             return Ok(Some(DisplayUpdate::GfxFrame(GfxFrameUpdate {
+                                capture_ms: frame.timestamp_us / 1000,
                                 h264_data: encoded.main_view.data,
                                 width: frame.width as u16,
                                 height: frame.height as u16,
@@ -1439,6 +1442,7 @@ impl MacDisplayUpdates {
                             self.last_idr_time = Instant::now();
                         }
                         return Ok(Some(DisplayUpdate::GfxFrame(GfxFrameUpdate {
+                            capture_ms: frame.timestamp_us / 1000,
                             h264_data: encoded.data,
                             width: frame.width as u16,
                             height: frame.height as u16,

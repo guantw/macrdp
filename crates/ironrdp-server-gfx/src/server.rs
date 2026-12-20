@@ -3,13 +3,16 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context as _, Result};
-use ironrdp_acceptor::{Acceptor, AcceptorResult, BeginResult, DesktopSize};
+use ironrdp_acceptor::{
+    Acceptor, AcceptorResult, BeginResult, ConnectionSetupHandler, ConnectorError, ConnectorErrorExt as _,
+    ConnectorResult, CredentialOrigin, DesktopSize, ReceivedCredentials,
+};
 use ironrdp_async::Framed;
 use ironrdp_cliprdr::backend::ClipboardMessage;
-use ironrdp_cliprdr::pdu::{FileContentsRequest, OwnedFileContentsResponse};
+use ironrdp_cliprdr::pdu::{ClipboardPdu, FileContentsRequest, FormatDataRequest, FormatList, OwnedFileContentsResponse};
 use ironrdp_core::{decode, encode_vec, impl_as_any};
-use ironrdp_displaycontrol::pdu::DisplayControlMonitorLayout;
-use ironrdp_displaycontrol::server::{DisplayControlHandler, DisplayControlServer};
+use ironrdp_displaycontrol::pdu::DisplayControlCapabilities;
+use ironrdp_displaycontrol::server::DisplayControlServer;
 use ironrdp_pdu::input::fast_path::{FastPathInput, FastPathInputEvent};
 use ironrdp_pdu::input::InputEventPdu;
 use ironrdp_pdu::mcs::{SendDataIndication, SendDataRequest};
@@ -18,9 +21,9 @@ pub use ironrdp_pdu::rdp::client_info::Credentials;
 use ironrdp_pdu::rdp::headers::{ServerDeactivateAll, ShareControlPdu};
 use ironrdp_pdu::x224::X224;
 use ironrdp_pdu::{decode_err, mcs, nego, rdp, Action, PduResult};
-use ironrdp_svc::{server_encode_svc_messages, ChannelFlags, StaticChannelId, StaticChannelSet, SvcProcessor};
+use ironrdp_svc::{server_encode_svc_messages, StaticChannelId, StaticChannelSet, SvcProcessor};
 use ironrdp_tokio::{split_tokio_framed, unsplit_tokio_framed, FramedRead, FramedWrite, TokioFramed};
-use rdpsnd::server::{RdpsndServer, RdpsndServerMessage};
+use rdpsnd::server::RdpsndServerMessage;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, Mutex};
@@ -30,11 +33,17 @@ use tracing::{debug, error, info, trace, warn};
 use {ironrdp_dvc as dvc, ironrdp_rdpsnd as rdpsnd};
 
 use crate::audio_input::AudioInputDvc;
-use crate::clipboard::{ClipboardChannel, CliprdrServerFactory};
+use crate::clipboard::{clipboard_message, ClipboardChannel, CliprdrServerFactory};
 use crate::display::{DisplayUpdate, RdpServerDisplay, RdpServerDisplayUpdates};
 use crate::encoder::{UpdateEncoder, UpdateEncoderCodecs};
 use crate::gfx::{GfxHandler, GfxState};
 use crate::handler::RdpServerInputHandler;
+use crate::multitransport::{self as udp, Driver, VideoPath};
+use ironrdp_pdu::gcc::MultiTransportFlags;
+use ironrdp_pdu::rdp::session_info::ServerAutoReconnect;
+use ironrdp_rdpeudp_tokio::UdpTransportSender;
+use tokio::net::UdpSocket;
+use crate::sound::AudioOutputChannel;
 use crate::{builder, capabilities, SoundServerFactory};
 
 #[derive(Clone)]
@@ -100,6 +109,30 @@ impl RdpServerSecurity {
     }
 }
 
+// The server has one local account. Windows may supply the client PC
+// as its domain. Check both local fields exactly before capability exchange.
+struct LocalAccount<'a>(Option<&'a Credentials>);
+
+#[async_trait::async_trait(?Send)]
+impl ConnectionSetupHandler for LocalAccount<'_> {
+    async fn handle_credentials(&mut self, received: Option<ReceivedCredentials>) -> ConnectorResult<()> {
+        if let Some(received) = received {
+            match received.origin {
+                CredentialOrigin::CredSspDelegated => return Ok(()),
+                CredentialOrigin::ClientInfo => {
+                    if self.0.is_some_and(|expected| {
+                        expected.username == received.credentials.username
+                            && expected.password == received.credentials.password
+                    }) {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        Err(ConnectorError::general("invalid credentials"))
+    }
+}
+
 struct AInputHandler {
     handler: Arc<std::sync::Mutex<Box<dyn RdpServerInputHandler>>>,
 }
@@ -144,23 +177,6 @@ impl dvc::DvcProcessor for AInputHandler {
 }
 
 impl dvc::DvcServerProcessor for AInputHandler {}
-
-struct DisplayControlBackend {
-    display: Arc<Mutex<Box<dyn RdpServerDisplay>>>,
-}
-
-impl DisplayControlBackend {
-    fn new(display: Arc<Mutex<Box<dyn RdpServerDisplay>>>) -> Self {
-        Self { display }
-    }
-}
-
-impl DisplayControlHandler for DisplayControlBackend {
-    fn monitor_layout(&self, layout: DisplayControlMonitorLayout) {
-        let display = Arc::clone(&self.display);
-        task::spawn_blocking(move || display.blocking_lock().request_layout(layout));
-    }
-}
 
 /// RDP Server
 ///
@@ -231,12 +247,19 @@ pub struct RdpServer {
     static_channels: StaticChannelSet,
     sound_factory: Option<Box<dyn SoundServerFactory>>,
     cliprdr_factory: Option<Box<dyn CliprdrServerFactory>>,
+    sound_receiver: Option<Arc<Mutex<mpsc::UnboundedReceiver<ServerEvent>>>>,
     ev_sender: mpsc::UnboundedSender<ServerEvent>,
     ev_receiver: Arc<Mutex<mpsc::UnboundedReceiver<ServerEvent>>>,
     creds: Option<Credentials>,
     local_addr: Option<SocketAddr>,
     gfx_state: Arc<std::sync::Mutex<GfxState>>,
     gfx_enabled: bool,
+    udp_enabled: bool,
+    prefer_udp: bool,
+    history: Option<udp::RouteHistory>,
+    video: VideoPath,
+    reconnect_cookie: Option<ServerAutoReconnect>,
+    tcp_retry_peer: Option<std::net::IpAddr>,
 }
 
 #[derive(Debug)]
@@ -248,6 +271,7 @@ pub enum ServerEvent {
     ClipboardFileContentsRequest(FileContentsRequest),
     ClipboardFileUnlock,
     Rdpsnd(RdpsndServerMessage),
+    AudioWave { data: Vec<u8>, timestamp: u32, ready: std::time::Instant },
     SetCredentials(Credentials),
     GetLocalAddr(oneshot::Sender<Option<SocketAddr>>),
 }
@@ -274,15 +298,12 @@ impl RdpServer {
         opts: RdpServerOptions,
         handler: Box<dyn RdpServerInputHandler>,
         display: Box<dyn RdpServerDisplay>,
-        mut sound_factory: Option<Box<dyn SoundServerFactory>>,
+        sound_factory: Option<Box<dyn SoundServerFactory>>,
         mut cliprdr_factory: Option<Box<dyn CliprdrServerFactory>>,
     ) -> Self {
         let (ev_sender, ev_receiver) = ServerEvent::create_channel();
         if let Some(cliprdr) = cliprdr_factory.as_mut() {
             cliprdr.set_sender(ev_sender.clone());
-        }
-        if let Some(snd) = sound_factory.as_mut() {
-            snd.set_sender(ev_sender.clone());
         }
         Self {
             opts,
@@ -290,6 +311,7 @@ impl RdpServer {
             display: Arc::new(Mutex::new(display)),
             static_channels: StaticChannelSet::new(),
             sound_factory,
+            sound_receiver: None,
             cliprdr_factory,
             ev_sender,
             ev_receiver: Arc::new(Mutex::new(ev_receiver)),
@@ -297,6 +319,12 @@ impl RdpServer {
             local_addr: None,
             gfx_state: Arc::new(std::sync::Mutex::new(GfxState::new(0, 0, false))),
             gfx_enabled: true,
+            udp_enabled: true,
+            prefer_udp: false,
+            history: None,
+            video: VideoPath::default(),
+            reconnect_cookie: None,
+            tcp_retry_peer: None,
         }
     }
 
@@ -308,6 +336,16 @@ impl RdpServer {
     /// Get a reference to the GFX state
     pub fn gfx_state(&self) -> &Arc<std::sync::Mutex<GfxState>> {
         &self.gfx_state
+    }
+
+    /// Allow the negotiated graphics tunnel. TCP remains available.
+    pub fn set_udp_enabled(&mut self, enabled: bool) {
+        self.udp_enabled = enabled;
+    }
+
+    /// Skip automatic quality selection, never the protocol or retry checks.
+    pub fn set_prefer_udp(&mut self, prefer_udp: bool) {
+        self.prefer_udp = prefer_udp;
     }
 
     /// Enable or disable GFX H.264 channel
@@ -330,18 +368,23 @@ impl RdpServer {
             acceptor.attach_static_channel(ClipboardChannel::new(backend));
         }
 
-        if let Some(factory) = self.sound_factory.as_deref() {
+        if let Some(factory) = self.sound_factory.as_deref_mut() {
+            // An encoded wave belongs to this connection's negotiated format.
+            // Never drain a previous client's waves into a new session.
+            let (tx, rx) = ServerEvent::create_channel();
+            factory.set_sender(tx);
+            self.sound_receiver = Some(Arc::new(Mutex::new(rx)));
             let backend = factory.build_backend();
 
-            acceptor.attach_static_channel(RdpsndServer::new(backend));
+            acceptor.attach_static_channel(AudioOutputChannel::new(backend, Arc::clone(&self.gfx_state)));
         }
 
-        let dcs_backend = DisplayControlBackend::new(Arc::clone(&self.display));
+        let caps = DisplayControlCapabilities::new(1, 3840, 2400).expect("valid display bounds");
         let mut dvc = dvc::DrdynvcServer::new()
             .with_dynamic_channel(AInputHandler {
                 handler: Arc::clone(&self.handler),
             })
-            .with_dynamic_channel(DisplayControlServer::new(Box::new(dcs_backend)));
+            .with_dynamic_channel(DisplayControlServer::new(caps));
 
         // Only register GFX channel if GFX frame sending is enabled
         if self.gfx_enabled {
@@ -362,7 +405,24 @@ impl RdpServer {
     }
 
     pub async fn run_connection(&mut self, stream: TcpStream) -> Result<()> {
+        self.video = VideoPath::default();
         let result = self.run_connection_inner(stream).await;
+        let lost = result.as_ref().is_err_and(|err| err.is::<udp::Lost>());
+        let peer = self.gfx_state.lock().unwrap().peer_addr;
+        if let Some(peer) = peer.filter(|_| self.video.moved.is_some()) {
+            self.history = Some(udp::RouteHistory {
+                peer, at: std::time::Instant::now(),
+                failed: lost || self.video.degraded >= 3,
+                stats: *self.video.feedback.0.lock().unwrap(),
+            });
+        }
+        if lost {
+            // Soft-Sync cannot be undone in this session. Leave the listener
+            // available for a fresh authenticated connection on TCP.
+            self.tcp_retry_peer = peer;
+            warn!("UDP graphics interrupted, next connection from this client will use TCP");
+        }
+        self.video = VideoPath::default();
         self.finish_connection().await;
         result
     }
@@ -370,6 +430,7 @@ impl RdpServer {
     /// Finish cleanup after a connection ends or the owner cancels `run()`.
     /// The connection future must be dropped before calling this method.
     pub async fn finish_connection(&self) {
+        self.gfx_state.lock().unwrap().transport_closed();
         if let Some(audio) = self.static_channels
             .get_by_type::<AudioInputDvc>()
             .and_then(|channel| channel.channel_processor_downcast_ref::<AudioInputDvc>())
@@ -386,6 +447,7 @@ impl RdpServer {
     }
 
     async fn run_connection_inner(&mut self, stream: TcpStream) -> Result<()> {
+        let local_addr = stream.local_addr()?;
         let peer_ip = stream.peer_addr().map(|addr| addr.ip()).ok();
         // Keep the metrics descriptor local to this future. Cancellation must
         // close it even when the shared graphics state outlives the connection.
@@ -428,9 +490,13 @@ impl RdpServer {
             gs.width = size.width;
             gs.height = size.height;
         }
-        let capabilities = capabilities::capabilities(&self.opts, size, refresh_rect);
+        let capabilities = capabilities::capabilities(&self.opts, size, refresh_rect, self.udp_enabled && self.gfx_enabled);
         let mut acceptor = Acceptor::new(self.opts.security.flag(), size, capabilities, self.creds.clone());
 
+        acceptor.set_graphics_pipeline_offer(self.gfx_enabled);
+        // ClientInfo is checked by LocalAccount. CredSSP still uses the
+        // configured credential list and is never replaced by this hook.
+        acceptor.set_accept_auto_reconnect(false);
         self.attach_channels(&mut acceptor, &stream);
         let framed = TokioFramed::new(stream);
 
@@ -455,6 +521,11 @@ impl RdpServer {
                 let mut framed = TokioFramed::new(accept);
 
                 acceptor.mark_security_upgrade_as_done();
+                let nla = acceptor.should_perform_credssp();
+                acceptor.set_allow_unverified_credentials(!nla);
+                // A cookie identifies a retry only *after* a fresh CredSSP
+                // login. A TLS-only login must always validate its password.
+                acceptor.set_accept_auto_reconnect(nla && self.reconnect_cookie.is_some());
 
                 if let RdpServerSecurity::Hybrid((_, pub_key)) = &self.opts.security {
                     // how to get the client name?
@@ -472,7 +543,20 @@ impl RdpServer {
                     .await?;
                 }
 
-                let framed = self.accept_finalize(framed, acceptor).await?;
+                let mut udp_socket = None;
+                if nla && self.gfx_enabled && self.udp_enabled && self.tcp_retry_peer != peer_ip {
+                    match UdpSocket::bind(local_addr).await {
+                        Ok(socket) => {
+                            acceptor.set_multitransport_offer(Some(
+                                MultiTransportFlags::TRANSPORT_TYPE_UDP_FECR
+                                    | MultiTransportFlags::SOFT_SYNC_TCP_TO_UDP,
+                            ));
+                            udp_socket = Some((socket, tls_acceptor.clone()));
+                        }
+                        Err(error) => warn!(%error, %local_addr, "UDP port unavailable, using TCP"),
+                    }
+                }
+                let framed = self.accept_finalize(framed, acceptor, udp_socket).await?;
                 debug!("Shutting down TLS connection");
                 let (mut tls_stream, _) = framed.into_inner();
                 if let Err(e) = tls_stream.shutdown().await {
@@ -481,7 +565,8 @@ impl RdpServer {
             }
 
             BeginResult::Continue(framed) => {
-                self.accept_finalize(framed, acceptor).await?;
+                acceptor.set_allow_unverified_credentials(true);
+                self.accept_finalize(framed, acceptor, None).await?;
             }
         };
 
@@ -552,6 +637,72 @@ impl RdpServer {
         self.static_channels.get_channel_id_by_type::<T>()
     }
 
+    fn drdynvc_id(&self) -> Option<StaticChannelId> {
+        self.get_channel_id_by_type::<dvc::DrdynvcServer>()
+            .or_else(|| self.get_channel_id_by_type::<AudioInputDvc>())
+    }
+
+    fn drdynvc(&mut self) -> Option<&mut dvc::DrdynvcServer> {
+        if self.static_channels.get_by_type::<AudioInputDvc>().is_some() {
+            return Some(&mut self.get_svc_processor::<AudioInputDvc>()?.transport);
+        }
+        self.static_channels.get_by_type_mut::<dvc::DrdynvcServer>()?.channel_processor_downcast_mut()
+    }
+
+    // Called only by the ordered display writer, between complete frames.
+    // An ACK or a late transport response must never split a TCP frame.
+    async fn graphics_route(
+        &mut self,
+        route: &GfxRoute,
+        io: u16,
+        writer: &mut impl FramedWrite,
+    ) -> Result<Option<UdpTransportSender>> {
+        let Some(sender) = self.video.sender.clone().filter(|_| self.video.confirmed == Some(true)) else {
+            return Ok(None);
+        };
+        if let Some(channel) = self.video.moved {
+            return Ok((channel == route.channel_id).then_some(sender));
+        }
+        if !self.prefer_udp && !self.video.prefer_tunnel(&self.gfx_state.lock().unwrap(), self.history.as_ref()) {
+            return Ok(None);
+        }
+        let dvc = self.drdynvc().context("missing dynamic channel transport")?;
+        if !dvc.is_channel_opened(route.channel_id) {
+            return Ok(None);
+        }
+        let request = dvc.request_reliable_udp(vec![route.channel_id])?;
+        let mut packet = Vec::new();
+        if self.video.can_reconnect {
+            let cookie = ServerAutoReconnect { logon_id: rand::random(), random_bits: rand::random() };
+            packet = udp::reconnect_packet(&cookie, route.user_channel_id, io)?;
+            self.reconnect_cookie = Some(cookie);
+        }
+        packet.extend(server_encode_svc_messages(vec![request], route.drdynvc_id, route.user_channel_id)?);
+        writer.write_all(&packet).await?;
+        self.video.moved = Some(route.channel_id);
+        self.gfx_state.lock().unwrap().begin_udp(self.video.feedback.clone());
+        info!(id = route.channel_id, "Graphics switched to reliable UDP, audio and input remain on TCP");
+        Ok(Some(sender))
+    }
+
+    async fn handle_tunnel(
+        &mut self, payload: &[u8], user: u16, writer: &mut impl FramedWrite,
+    ) -> Result<()> {
+        let Some(id) = self.drdynvc_id() else { return Ok(()) };
+        let Some(dvc) = self.drdynvc() else { return Ok(()) };
+        // Upstream rejects control PDUs and all non-migrated channel IDs.
+        match dvc.process_tunnel(payload) {
+            Ok(replies) => {
+                let replies = self.video.route_replies(replies).await?;
+                if !replies.is_empty() {
+                    writer.write_all(&server_encode_svc_messages(replies, id, user)?).await?;
+                }
+            }
+            Err(error) => debug!(%error, "Ignoring invalid tunnel data"),
+        }
+        Ok(())
+    }
+
     async fn dispatch_pdu(
         &mut self,
         action: Action,
@@ -589,7 +740,7 @@ impl RdpServer {
         buffer: &mut Vec<u8>,
         mut encoder: UpdateEncoder,
         gfx_state: &Arc<std::sync::Mutex<GfxState>>,
-        drdynvc_channel_id: Option<StaticChannelId>,
+        channel: Option<GfxChannel<'_, '_>>,
     ) -> Result<(RunState, UpdateEncoder)> {
         if let DisplayUpdate::Resize(desktop_size) = update {
             debug!(?desktop_size, "Display resize");
@@ -598,90 +749,69 @@ impl RdpServer {
             return Ok((RunState::DeactivationReactivation { desktop_size }, encoder));
         }
 
-        // Handle GFX frames through the DVC channel
-        if let DisplayUpdate::GfxFrame(ref gfx_frame) = update {
-            let mut state = gfx_state.lock().unwrap();
-            if state.is_ready() {
-                if let Some(drdynvc_id) = drdynvc_channel_id {
-                    let channel_id = state.channel_id.unwrap();
-                    // All frame PDUs combined into a single ZGFX-wrapped buffer
-                    let pdu_data = match GfxHandler::create_frame_pdu(&mut state, gfx_frame) {
-                        Ok(data) => data,
-                        Err(e) => {
-                            drop(state);
-                            // Client negotiated GFX without AVC420: the display layer should be
-                            // sending GfxUncompressed instead. Warn once per ~5 s, drop the frame.
-                            static LAST_WARN: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
-                            let mut last = LAST_WARN.lock().unwrap();
-                            if last.is_none_or(|t| t.elapsed() >= core::time::Duration::from_secs(5)) {
-                                warn!("Dropping GfxFrame: {e}");
-                                *last = Some(std::time::Instant::now());
+        // Finish packet construction under the state lock. Neither pacing
+        // nor a blocked socket may prevent the other channels from running.
+        if matches!(update, DisplayUpdate::GfxFrame(_) | DisplayUpdate::GfxUncompressed(_)) {
+            let prepared = {
+                let mut state = gfx_state.lock().unwrap();
+                match (&update, channel.filter(|_| state.is_ready())) {
+                    (DisplayUpdate::GfxFrame(frame), Some(id)) => {
+                        let data = match GfxHandler::create_frame_pdu(&mut state, frame) {
+                            Ok(data) => data,
+                            Err(e) => {
+                                // The client negotiated GFX without AVC420.
+                                static LAST_WARN: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+                                let mut last = LAST_WARN.lock().unwrap();
+                                if last.is_none_or(|t| t.elapsed() >= core::time::Duration::from_secs(5)) {
+                                    warn!("Dropping GfxFrame: {e}");
+                                    *last = Some(std::time::Instant::now());
+                                }
+                                return Ok((RunState::Continue, encoder));
                             }
-                            return Ok((RunState::Continue, encoder));
-                        }
-                    };
-                    drop(state); // release lock before async
-
-                    // Send as a single DVC message (auto-fragmented by encode_dvc_messages)
-                    let dvc_messages: Vec<dvc::DvcMessage> = vec![Box::new(crate::gfx::RawGfxPdu(pdu_data))];
-                    let svc_messages = dvc::encode_dvc_messages(
-                        channel_id,
-                        dvc_messages,
-                        ChannelFlags::SHOW_PROTOCOL,
-                    ).context("Failed to encode DVC messages")?;
-
-                    let data = server_encode_svc_messages(
-                        svc_messages,
-                        drdynvc_id,
-                        user_channel_id,
-                    )?;
-                    writer.write_all(&data).await
-                        .context("failed to write GFX frame")?;
-                    gfx_state.lock().unwrap().record_frame_sent();
-
-                    return Ok((RunState::Continue, encoder));
-                }
-            } else {
-                drop(state);
-                // GFX not ready yet, fall through to bitmap encoding
-                trace!("GFX not ready, falling back to bitmap path");
-            }
-        }
-
-        // Handle GFX uncompressed dirty rect updates through the DVC channel
-        if let DisplayUpdate::GfxUncompressed(ref uncompressed) = update {
-            let mut state = gfx_state.lock().unwrap();
-            if state.is_ready() {
-                if let Some(drdynvc_id) = drdynvc_channel_id {
-                    let channel_id = state.channel_id.unwrap();
-                    let pdu_data = GfxHandler::create_uncompressed_pdu(&mut state, uncompressed);
-                    let has_frame = !pdu_data.is_empty();
-                    drop(state);
-
-                    let dvc_messages: Vec<dvc::DvcMessage> = vec![Box::new(crate::gfx::RawGfxPdu(pdu_data))];
-                    let svc_messages = dvc::encode_dvc_messages(
-                        channel_id,
-                        dvc_messages,
-                        ChannelFlags::SHOW_PROTOCOL,
-                    ).context("Failed to encode DVC messages")?;
-
-                    let data = server_encode_svc_messages(
-                        svc_messages,
-                        drdynvc_id,
-                        user_channel_id,
-                    )?;
-                    writer.write_all(&data).await
-                        .context("failed to write GFX uncompressed frame")?;
-                    if has_frame {
-                        gfx_state.lock().unwrap().record_frame_sent();
+                        };
+                        Some((state.channel_id.unwrap(), id, data, frame.capture_ms))
                     }
-
-                    return Ok((RunState::Continue, encoder));
+                    (DisplayUpdate::GfxUncompressed(frame), Some(id)) => {
+                        let data = GfxHandler::create_uncompressed_pdu(&mut state, frame);
+                        if data.is_empty() { return Ok((RunState::Continue, encoder)); }
+                        Some((state.channel_id.unwrap(), id, data, frame.capture_ms))
+                    }
+                    _ => None,
                 }
-            } else {
-                drop(state);
-                trace!("GFX not ready for uncompressed, falling back to bitmap path");
+            };
+            if let Some((channel_id, channel, data, capture_ms)) = prepared {
+                let route = GfxRoute { channel_id, drdynvc_id: channel.id, user_channel_id };
+                let udp = if let Some(server) = channel.server {
+                    let mut server = server.lock().await;
+                    server.graphics_route(&route, io_channel_id, writer).await?.map(|sender| {
+                        let probes = server.video.probes.as_mut().and_then(|p| p.bracket(data.len()));
+                        (sender, probes)
+                    })
+                } else {
+                    None
+                };
+                let start = std::time::Instant::now();
+                let on_udp = udp.is_some();
+                let (wire_bytes, blocked) = if let Some((sender, probes)) = udp {
+                    (udp::write_frame(&sender, channel_id, &data, probes).await?, std::time::Duration::ZERO)
+                } else {
+                    write_gfx(writer, buffer, &data, route, gfx_state)
+                        .await.context("failed to write GFX frame")?
+                };
+                let elapsed = start.elapsed();
+                let mut state = gfx_state.lock().unwrap();
+                // The UDP sender completes on enqueue. Use the client ACK
+                // for output metrics whenever the client provides one.
+                if !on_udp || state.acks_suspended {
+                    state.record_frame_sent();
+                }
+                state.record_video_timing(capture_ms);
+                if matches!(&update, DisplayUpdate::GfxFrame(frame) if !frame.is_keyframe) {
+                    state.record_gfx_write(elapsed, wire_bytes, blocked);
+                }
+                return Ok((RunState::Continue, encoder));
             }
+            trace!("GFX not ready, falling back to bitmap path");
         }
 
         let is_bitmap = matches!(&update, DisplayUpdate::Bitmap(_));
@@ -725,7 +855,7 @@ impl RdpServer {
         io_channel_id: u16,
         mut encoder: UpdateEncoder,
         gfx_state: &Arc<std::sync::Mutex<GfxState>>,
-        drdynvc_channel_id: Option<StaticChannelId>,
+        channel: Option<GfxChannel<'_, '_>>,
     ) -> Result<RunState> {
         let (tx, mut rx) = mpsc::channel(1);
         let prepare = async move {
@@ -750,7 +880,7 @@ impl RdpServer {
                 tokio::task::yield_now().await;
                 let (state, enc) = Self::dispatch_display_update(
                     update, writer, user_channel_id, io_channel_id,
-                    &mut buffer, encoder, gfx_state, drdynvc_channel_id,
+                    &mut buffer, encoder, gfx_state, channel,
                 ).await?;
                 match state {
                     RunState::Continue => encoder = enc,
@@ -772,41 +902,46 @@ impl RdpServer {
     }
 
     async fn dispatch_server_events(
-        &mut self,
+        server: &Mutex<&mut Self>,
         events: &mut Vec<ServerEvent>,
         writer: &mut impl FramedWrite,
         user_channel_id: u16,
     ) -> Result<RunState> {
-        // Avoid wave message queuing up and causing extra delays.
-        // This is a naive solution, better solutions should compute the actual delay, add IO priority, encode audio, use UDP etc.
-        // 4 frames should roughly corresponds to hundreds of ms in regular setups.
-        let mut wave_limit = 4;
+        let mut waves = 0;
         for event in events.drain(..) {
             trace!(kind = ?std::mem::discriminant(&event), "Dispatching");
+            // Channel state is needed only until the message is built. Inbound
+            // input and acknowledgements must keep flowing while the writer waits.
+            let (event, ready) = match event {
+                ServerEvent::AudioWave { data, timestamp, ready } => {
+                    (ServerEvent::Rdpsnd(RdpsndServerMessage::Wave(data, timestamp)), Some(ready))
+                }
+                event => (event, None),
+            };
+            let mut this = server.lock().await;
             match event {
                 ServerEvent::Quit(reason) => {
                     debug!("Got quit event: {reason}");
                     return Ok(RunState::Disconnect);
                 }
                 ServerEvent::GetLocalAddr(tx) => {
-                    let _ = tx.send(self.local_addr);
+                    let _ = tx.send(this.local_addr);
                 }
                 ServerEvent::SetCredentials(creds) => {
-                    self.set_credentials(Some(creds));
+                    this.set_credentials(Some(creds));
                 }
+                ServerEvent::AudioWave { .. } => unreachable!(),
                 ServerEvent::Rdpsnd(s) => {
-                    let Some(rdpsnd) = self.get_svc_processor::<RdpsndServer>() else {
+                    let is_wave = matches!(s, RdpsndServerMessage::Wave(..));
+                    let Some(rdpsnd) = this.get_svc_processor::<AudioOutputChannel>() else {
                         warn!("No rdpsnd channel, dropping event");
                         continue;
                     };
                     let msgs = match s {
                         RdpsndServerMessage::Wave(data, ts) => {
-                            if wave_limit == 0 {
-                                debug!("Dropping wave");
-                                continue;
-                            }
-                            wave_limit -= 1;
-                            match rdpsnd.wave(data, ts) {
+                            if !rdpsnd.accept_wave(waves) { continue; }
+                            waves += 1;
+                            match rdpsnd.wave(data, ts, ready) {
                                 Ok(msgs) => msgs,
                                 Err(e) => {
                                     // Wave before handshake complete — drop silently
@@ -816,63 +951,85 @@ impl RdpServer {
                             }
                         }
                         RdpsndServerMessage::SetVolume { left, right } => {
-                            rdpsnd.set_volume(left, right).context("failed to send rdpsnd event")?
+                            rdpsnd.inner.set_volume(left, right).context("failed to send rdpsnd event")?
                         }
                         RdpsndServerMessage::Close => {
-                            rdpsnd.close().context("failed to send rdpsnd event")?
+                            rdpsnd.inner.close().context("failed to send rdpsnd event")?
                         }
                         RdpsndServerMessage::Error(error) => {
                             error!(?error, "Handling rdpsnd event");
                             continue;
                         }
                     };
-                    let channel_id = self
-                        .get_channel_id_by_type::<RdpsndServer>()
+                    let channel_id = this
+                        .get_channel_id_by_type::<AudioOutputChannel>()
                         .ok_or_else(|| anyhow!("SVC channel not found"))?;
                     let data = server_encode_svc_messages(msgs.into(), channel_id, user_channel_id)?;
+                    drop(this);
+                    let started = std::time::Instant::now();
                     writer.write_all(&data).await?;
+                    let elapsed = started.elapsed();
+                    let mut this = server.lock().await;
+                    this.gfx_state.lock().unwrap().transport.audio_bytes += data.len() as u64;
+                    if is_wave && tracing::enabled!(target: "macrdp_perf", tracing::Level::DEBUG) {
+                        if let Some(channel) = this.get_svc_processor::<AudioOutputChannel>() {
+                            channel.written(elapsed);
+                        }
+                    }
                 }
                 ServerEvent::Clipboard(c) => {
-                    let Some(channel) = self.get_svc_processor::<ClipboardChannel>() else {
+                    let Some(channel) = this.get_svc_processor::<ClipboardChannel>() else {
                         warn!("No clipboard channel, dropping event");
                         continue;
                     };
-                    let cliprdr = &channel.inner;
-                    let msgs = match c {
-                        ClipboardMessage::SendInitiateCopy(formats) => cliprdr.initiate_copy(&formats),
-                        ClipboardMessage::SendFormatData(data) => cliprdr.submit_format_data(data),
-                        ClipboardMessage::SendInitiatePaste(format) => cliprdr.initiate_paste(format),
+                    let pdu = match c {
+                        ClipboardMessage::SendInitiateCopy(formats) => {
+                            ClipboardPdu::FormatList(FormatList::new_unicode(&formats, channel.uses_long_names())?)
+                        }
                         ClipboardMessage::Error(error) => {
                             error!(?error, "Handling clipboard event");
                             continue;
                         }
-                    }
-                    .context("failed to send clipboard event")?;
-                    let channel_id = self
+                        _ if !channel.ready() => continue,
+                        ClipboardMessage::SendFormatData(data) => ClipboardPdu::FormatDataResponse(data),
+                        ClipboardMessage::SendInitiatePaste(format) => {
+                            ClipboardPdu::FormatDataRequest(FormatDataRequest { format })
+                        }
+                        ClipboardMessage::SendFileContentsRequest(r) => ClipboardPdu::FileContentsRequest(r),
+                        ClipboardMessage::SendFileContentsResponse(r) => ClipboardPdu::FileContentsResponse(r),
+                        ClipboardMessage::SendInitiateFileCopy(_) => {
+                            warn!("File lists must be offered by the clipboard backend through SendInitiateCopy");
+                            continue;
+                        }
+                    };
+                    let channel_id = this
                         .get_channel_id_by_type::<ClipboardChannel>()
                         .ok_or_else(|| anyhow!("SVC channel not found"))?;
-                    let data = server_encode_svc_messages(msgs.into(), channel_id, user_channel_id)?;
+                    let data = server_encode_svc_messages(vec![clipboard_message(pdu)], channel_id, user_channel_id)?;
+                    drop(this);
                     writer.write_all(&data).await?;
                 }
                 ServerEvent::ClipboardFileContents(response) => {
                     let stream = response.stream_id();
                     let bytes = response.data().len();
-                    let Some(channel) = self.get_svc_processor::<ClipboardChannel>() else {
+                    let Some(channel) = this.get_svc_processor::<ClipboardChannel>() else {
                         warn!(stream, "CLIPRDR no channel for file contents response");
                         continue;
                     };
-                    let msgs = channel.inner
-                        .submit_file_contents(response)
-                        .context("failed to submit file contents")?;
-                    let channel_id = self
+                    if !channel.ready() {
+                        continue;
+                    }
+                    let msg = clipboard_message(ClipboardPdu::FileContentsResponse(response));
+                    let channel_id = this
                         .get_channel_id_by_type::<ClipboardChannel>()
                         .ok_or_else(|| anyhow!("SVC channel not found"))?;
-                    let data = server_encode_svc_messages(msgs.into(), channel_id, user_channel_id)?;
+                    let data = server_encode_svc_messages(vec![msg], channel_id, user_channel_id)?;
+                    drop(this);
                     writer.write_all(&data).await?;
                     info!(target: "clipboard_files", stream, bytes, "CLIPRDR sent file contents response");
                 }
                 ServerEvent::ClipboardFileLock | ServerEvent::ClipboardFileUnlock => {
-                    let Some(channel) = self.get_svc_processor::<ClipboardChannel>() else {
+                    let Some(channel) = this.get_svc_processor::<ClipboardChannel>() else {
                         continue;
                     };
                     let message = if matches!(event, ServerEvent::ClipboardFileLock) {
@@ -881,18 +1038,19 @@ impl RdpServer {
                         channel.unlock_files()
                     };
                     if let Some(message) = message {
-                        let channel_id = self.get_channel_id_by_type::<ClipboardChannel>()
+                        let channel_id = this.get_channel_id_by_type::<ClipboardChannel>()
                             .ok_or_else(|| anyhow!("SVC channel not found"))?;
                         let data = server_encode_svc_messages(vec![message], channel_id, user_channel_id)?;
+                        drop(this);
                         writer.write_all(&data).await?;
                     }
                 }
                 ServerEvent::ClipboardFileContentsRequest(request) => {
-                    let channel_id = self
+                    let channel_id = this
                         .get_channel_id_by_type::<ClipboardChannel>()
                         .ok_or_else(|| anyhow!("SVC channel not found"))?;
                     let stream = request.stream_id;
-                    let channel = self.get_svc_processor::<ClipboardChannel>()
+                    let channel = this.get_svc_processor::<ClipboardChannel>()
                         .ok_or_else(|| anyhow!("SVC channel not found"))?;
                     let id = channel.active_id;
                     let svc_msg = channel.request_contents(request);
@@ -901,6 +1059,7 @@ impl RdpServer {
                         channel_id,
                         user_channel_id,
                     )?;
+                    drop(this);
                     writer.write_all(&data).await?;
                     info!(target: "clipboard_files", stream, ?id, "CLIPRDR sent file contents request");
                 }
@@ -917,6 +1076,7 @@ impl RdpServer {
         io_channel_id: u16,
         user_channel_id: u16,
         encoder: UpdateEncoder,
+        driver: &mut Driver,
     ) -> Result<RunState>
     where
         R: FramedRead,
@@ -928,6 +1088,9 @@ impl RdpServer {
         let mut writer = SharedWriter::new(writer);
         let mut display_writer = writer.clone();
         let mut event_writer = writer.clone();
+        let mut sound_writer = writer.clone();
+        let sound_receiver = self.sound_receiver.clone()
+            .filter(|_| self.get_channel_id_by_type::<AudioOutputChannel>().is_some());
         let ev_receiver = Arc::clone(&self.ev_receiver);
         let gfx_state = Arc::clone(&self.gfx_state);
 
@@ -940,29 +1103,84 @@ impl RdpServer {
         }
 
         // Get DRDYNVC channel ID for sending GFX frames
-        let drdynvc_channel_id = self.get_channel_id_by_type::<dvc::DrdynvcServer>()
-            .or_else(|| self.get_channel_id_by_type::<AudioInputDvc>());
-
+        let drdynvc_id = self.drdynvc_id();
+        let can_migrate = self.video.request.is_some() && self.video.confirmed != Some(false);
         let s = Rc::new(Mutex::new(self));
+        let display_server = Rc::clone(&s);
+        let channel = drdynvc_id.map(|id| GfxChannel {
+            id,
+            server: can_migrate.then_some(&*display_server),
+        });
 
         let this = Rc::clone(&s);
         let dispatch_pdu = async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_millis(500));
+            let mut probe_due = true;
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
-                let (action, bytes) = reader.read_pdu().await?;
-                let mut this = this.lock().await;
-                match this
-                    .dispatch_pdu(action, bytes, &mut writer, io_channel_id, user_channel_id)
-                    .await?
-                {
-                    RunState::Continue => continue,
-                    state => break Ok(state),
+                tokio::select! {
+                    _ = tick.tick() => {
+                        let mut server = this.lock().await;
+                        let gfx = server.gfx_state.clone();
+                        if server.video.stalled(&gfx.lock().unwrap()) {
+                            warn!("UDP ACK progress stopped while the TCP session remained responsive");
+                            return Err(udp::Lost.into());
+                        }
+                        let probe = probe_due;
+                        probe_due = !probe_due;
+                        if let Some(probes) = server.video.probes.as_mut().filter(|_| probe) {
+                            let bytes = probes.tick(user_channel_id)?;
+                            drop(server);
+                            writer.write_all(&bytes).await?;
+                        }
+                    }
+                    pdu = reader.read_pdu() => {
+                        let (action, bytes) = pdu?;
+                        let mut server = this.lock().await;
+                        server.video.tcp_rx = Some(std::time::Instant::now());
+                        let state = server.dispatch_pdu(action, bytes, &mut writer, io_channel_id, user_channel_id).await?;
+                        if state != RunState::Continue { break Ok(state); }
+                        if server.video.confirmed == Some(false) && server.video.request.take().is_some() {
+                            *driver = Driver::default();
+                            server.video.sender = None;
+                            info!("Client declined UDP, keeping graphics on TCP");
+                        }
+                        if driver.early.is_some() && server.drdynvc().is_some_and(|d| d.soft_sync_response_received()) {
+                            let payload = driver.early.take().unwrap();
+                            server.handle_tunnel(&payload, user_channel_id, &mut writer).await?;
+                        }
+                    }
+                    event = driver.next(), if driver.early.is_none() => {
+                        let mut server = this.lock().await;
+                        match event {
+                            udp::Event::Ready(sender) => server.video.sender = Some(sender),
+                            udp::Event::Closed if server.video.moved.is_some() => return Err(udp::Lost.into()),
+                            udp::Event::Closed => {
+                                *driver = Driver::default();
+                                server.video.request = None;
+                                server.video.sender = None;
+                            }
+                            udp::Event::Payload(message) => {
+                                if let Some(probes) = &mut server.video.probes { probes.receive(&message); }
+                                let payload = message.data;
+                                if payload.is_empty() { continue; }
+                                // A UDP ACK can race ahead of the TCP Soft-Sync response.
+                                // Keep one and leave the rest in the bounded receive queue.
+                                if server.drdynvc().is_some_and(|d| d.soft_sync_awaiting_response()) {
+                                    driver.early = Some(payload);
+                                } else {
+                                    server.handle_tunnel(&payload, user_channel_id, &mut writer).await?;
+                                }
+                            }
+                        }
+                    }
                 }
             }
         };
 
         let dispatch_display = Self::dispatch_display_updates(
             display_updates, &mut display_writer, user_channel_id, io_channel_id,
-            encoder, &gfx_state, drdynvc_channel_id,
+            encoder, &gfx_state, channel,
         );
 
         let this = Rc::clone(&s);
@@ -978,22 +1196,34 @@ impl RdpServer {
                 while let Ok(ev) = ev_receiver.try_recv() {
                     events.push(ev);
                 }
-                let mut this = this.lock().await;
-                match this
-                    .dispatch_server_events(&mut events, &mut event_writer, user_channel_id)
-                    .await?
-                {
+                match Self::dispatch_server_events(&this, &mut events, &mut event_writer, user_channel_id).await? {
                     RunState::Continue => continue,
                     state => break Ok(state),
                 }
             }
         };
 
-        let state = tokio::select!(
-            state = dispatch_pdu => state,
-            state = dispatch_display => state,
-            state = dispatch_events => state,
-        );
+        let dispatch_sound = async move {
+            let Some(receiver) = sound_receiver else { return std::future::pending().await };
+            let mut receiver = receiver.lock().await;
+            let mut waves = Vec::with_capacity(8);
+            while receiver.recv_many(&mut waves, 100).await != 0 {
+                let state = Self::dispatch_server_events(&s, &mut waves, &mut sound_writer, user_channel_id).await?;
+                if state != RunState::Continue { return Ok(state); }
+            }
+            std::future::pending().await
+        };
+        // Poll ready audio first at each video batch boundary. Keep ordinary
+        // input, display and control traffic fair relative to one another.
+        let state = tokio::select! {
+            biased;
+            state = dispatch_sound => state,
+            state = async { tokio::select! {
+                state = dispatch_pdu => state,
+                state = dispatch_display => state,
+                state = dispatch_events => state,
+            }} => state,
+        };
 
         debug!("End of client loop: {state:?}");
         state
@@ -1004,6 +1234,7 @@ impl RdpServer {
         reader: &mut Framed<R>,
         writer: &mut Framed<W>,
         result: AcceptorResult,
+        driver: &mut Driver,
     ) -> Result<RunState>
     where
         R: FramedRead,
@@ -1015,7 +1246,7 @@ impl RdpServer {
             let mut display = self.display.lock().await;
             self.gfx_state.lock().unwrap().client_name = result.client_name.clone();
             display.connection_started().await;
-            display.set_client_monitor_count(result.client_monitor_count).await?;
+            display.set_client_monitor_count(result.client_monitors.len().max(1)).await?;
         }
 
         if !result.input_events.is_empty() {
@@ -1029,7 +1260,9 @@ impl RdpServer {
             .await?;
         }
 
-        self.static_channels = result.static_channels;
+        if let Some(channels) = result.static_channels {
+            self.static_channels = channels;
+        }
         if !result.reactivation {
             for (_type_id, channel, channel_id) in self.static_channels.iter_mut() {
                 debug!(?channel, ?channel_id, "Start");
@@ -1133,7 +1366,7 @@ impl RdpServer {
         };
 
         let state = self
-            .client_loop(reader, writer, result.io_channel_id, result.user_channel_id, encoder)
+            .client_loop(reader, writer, result.io_channel_id, result.user_channel_id, encoder, driver)
             .await
             .context("client loop failure")?;
 
@@ -1269,10 +1502,29 @@ impl RdpServer {
                     return self.handle_io_channel_data(data).await;
                 }
 
+                if self.video.on_message(data.channel_id, &data.user_data) {
+                    return Ok(false);
+                }
                 if let Some(svc) = self.static_channels.get_by_channel_id_mut(data.channel_id) {
-                    let response_pdus = svc.process(&data.user_data)?;
-                    let response = server_encode_svc_messages(response_pdus, data.channel_id, user_channel_id)?;
-                    writer.write_all(&response).await?;
+                    let mut response_pdus = svc.process(&data.user_data)?;
+                    if Some(data.channel_id) == self.drdynvc_id() {
+                        response_pdus = self.video.route_replies(response_pdus).await?;
+                        let dvc = self.drdynvc().context("missing dynamic channel transport")?;
+                        if let Some(mut control) = dvc.get_channel_id_by_type::<DisplayControlServer>()
+                            .and_then(|id| dvc.dvc_by_id_mut::<DisplayControlServer>(id))
+                        {
+                            for layout in control.processor_mut().take_monitor_layouts() {
+                                let display = Arc::clone(&self.display);
+                                task::spawn_blocking(move || display.blocking_lock().request_layout(layout));
+                            }
+                        }
+                    }
+                    // Most input, microphone and frame ACK messages are one-way.
+                    // Even an empty write takes the shared writer and flushes TLS.
+                    if !response_pdus.is_empty() {
+                        let response = server_encode_svc_messages(response_pdus, data.channel_id, user_channel_id)?;
+                        writer.write_all(&response).await?;
+                    }
                 } else {
                     warn!(channel_id = data.channel_id, "Unexpected channel received: ID",);
                 }
@@ -1325,18 +1577,55 @@ impl RdpServer {
         }
     }
 
-    async fn accept_finalize<S>(&mut self, mut framed: TokioFramed<S>, mut acceptor: Acceptor) -> Result<TokioFramed<S>>
+    async fn accept_finalize<S>(
+        &mut self,
+        mut framed: TokioFramed<S>,
+        mut acceptor: Acceptor,
+        mut socket: Option<(UdpSocket, TlsAcceptor)>,
+    ) -> Result<TokioFramed<S>>
     where
         S: AsyncRead + AsyncWrite + Sync + Send + Unpin,
     {
+        let mut driver = Driver::default();
         loop {
-            let (new_framed, result) = ironrdp_acceptor::accept_finalize(framed, &mut acceptor)
-                .await
-                .context("failed to accept client during finalize")?;
-
+            let (new_framed, result) = ironrdp_acceptor::accept_finalize_with_handlers(
+                framed,
+                &mut acceptor,
+                &mut LocalAccount(self.creds.as_ref()),
+                async |request, soft_sync| {
+                    if let Some((socket, tls)) = socket.take().filter(|_| soft_sync) {
+                        driver.start(socket, &tls, request);
+                    }
+                },
+            ).await.context("failed to accept client during finalize")?;
+            drop(socket.take());
+            if !result.reactivation {
+                self.video.probes = result.message_channel_id.filter(|_| result.client_early_capability_flags
+                    .contains(ironrdp_pdu::gcc::ClientEarlyCapabilityFlags::SUPPORT_NET_CHAR_AUTODETECT))
+                    .map(|channel| udp::Probes::new(channel, Arc::clone(&self.gfx_state)));
+                self.video.feedback = driver.feedback.clone();
+                if result.auto_reconnect.as_ref().is_some_and(|retry| {
+                    self.reconnect_cookie.as_ref().is_some_and(|cookie| retry.verify(cookie))
+                }) {
+                    driver = Driver::default();
+                    info!("Authenticated auto-reconnect on TCP");
+                } else if acceptor.multitransport_soft_sync_negotiated() == Some(true) {
+                    if let (Some(channel), Some(request)) = (result.message_channel_id, acceptor.multitransport_request()) {
+                        self.video.request = Some((channel, request.request_id));
+                        self.video.can_reconnect = true;
+                    }
+                }
+                self.reconnect_cookie = None;
+                self.tcp_retry_peer = None;
+            }
+            if self.video.confirmed.is_none() {
+                self.video.confirmed = result.multitransport_response_success;
+            }
+            if self.video.request.is_none() || self.video.confirmed == Some(false) {
+                driver = Driver::default();
+            }
             let (mut reader, mut writer) = split_tokio_framed(new_framed);
-
-            match self.client_accepted(&mut reader, &mut writer, result).await? {
+            match self.client_accepted(&mut reader, &mut writer, result, &mut driver).await? {
                 RunState::Continue => {
                     unreachable!();
                 }
@@ -1347,7 +1636,6 @@ impl RdpServer {
                     // various state issues during client resize.
                     acceptor = Acceptor::new_deactivation_reactivation(
                         acceptor,
-                        core::mem::take(&mut self.static_channels),
                         desktop_size,
                     )?;
                     framed = unsplit_tokio_framed(reader, writer);
@@ -1363,8 +1651,103 @@ impl RdpServer {
 
     pub fn set_credentials(&mut self, creds: Option<Credentials>) {
         debug!("Changing credentials");
+        self.reconnect_cookie = None;
+        self.video.can_reconnect = false;
         self.creds = creds
     }
+}
+
+#[derive(Clone, Copy)]
+struct GfxChannel<'a, 'b> {
+    id: StaticChannelId,
+    server: Option<&'a Mutex<&'b mut RdpServer>>,
+}
+
+struct GfxRoute {
+    channel_id: u32,
+    drdynvc_id: StaticChannelId,
+    user_channel_id: u16,
+}
+
+/// Packetize directly from the ZGFX buffer. Each DVC fragment fits in one
+/// complete static-channel PDU. Keep writes within one TLS record so a
+/// pending write from another channel can run between batches.
+async fn write_gfx(
+    writer: &mut impl FramedWrite,
+    buffer: &mut Vec<u8>,
+    data: &[u8],
+    route: GfxRoute,
+    gfx: &std::sync::Mutex<GfxState>,
+) -> Result<(usize, std::time::Duration)> {
+    use dvc::pdu::{DataFirstPdu, DataPdu, DrdynvcDataPdu};
+    use ironrdp_core::{encode_buf, Encode, WriteBuf};
+    use ironrdp_pdu::rdp::vc::{ChannelControlFlags as Flags, ChannelPduHeader};
+
+    const CHUNK: usize = DrdynvcDataPdu::MAX_DATA_SIZE;
+    let GfxRoute { channel_id, drdynvc_id, user_channel_id } = route;
+    let (audio_active, batch_bytes) = {
+        let state = gfx.lock().unwrap();
+        (state.audio_active, state.batch_bytes())
+    };
+    let mut wire_bytes = 0;
+    let mut blocked = std::time::Duration::ZERO;
+    let send_batch = async |writer: &mut _, bytes: &[u8]| -> std::io::Result<std::time::Duration> {
+        let mut wait = std::time::Duration::ZERO;
+        if audio_active {
+            // Use the available TCP flight window for motion bursts. Yield to
+            // sound between batches and wait only on real socket pressure.
+            task::yield_now().await;
+            if gfx.lock().unwrap().video_backlogged() {
+                let start = std::time::Instant::now();
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    if !gfx.lock().unwrap().video_backlogged() { break; }
+                }
+                wait = start.elapsed();
+            }
+        }
+        FramedWrite::write_all(writer, bytes).await?;
+        Ok(wait)
+    };
+    let total = u32::try_from(data.len())?;
+    let mut batch = WriteBuf::from_vec(std::mem::take(buffer));
+    let mut packet = WriteBuf::new();
+    for (i, bytes) in data.chunks(CHUNK).enumerate() {
+        // Encode just the variable-width DVC header and append the borrowed
+        // payload, avoiding an owned Vec and a boxed message per fragment.
+        let header = if i == 0 && data.len() >= CHUNK {
+            DrdynvcDataPdu::DataFirst(DataFirstPdu::new(channel_id, total, Vec::new()))
+        } else {
+            DrdynvcDataPdu::Data(DataPdu::new(channel_id, Vec::new()))
+        };
+        let length = header.size() + bytes.len();
+        debug_assert!(length <= ironrdp_svc::CHANNEL_CHUNK_LENGTH);
+        packet.clear();
+        encode_buf(&ChannelPduHeader {
+            length: length as u32,
+            flags: Flags::FLAG_FIRST | Flags::FLAG_LAST | Flags::FLAG_SHOW_PROTOCOL,
+        }, &mut packet)?;
+        encode_buf(&header, &mut packet)?;
+        packet.write_slice(bytes);
+
+        let pdu = X224(SendDataIndication {
+            initiator_id: user_channel_id,
+            channel_id: drdynvc_id,
+            user_data: packet.filled().into(),
+        });
+        if batch.filled_len() + pdu.size() > batch_bytes {
+            blocked += send_batch(writer, batch.filled()).await?;
+            wire_bytes += batch.filled_len();
+            batch.clear();
+        }
+        encode_buf(&pdu, &mut batch)?;
+    }
+    if batch.filled_len() != 0 {
+        blocked += send_batch(writer, batch.filled()).await?;
+        wire_bytes += batch.filled_len();
+    }
+    *buffer = batch.into_inner();
+    Ok((wire_bytes, blocked))
 }
 
 async fn deactivate_all(
@@ -1615,14 +1998,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn large_gfx_frame_allows_another_channel_between_complete_packets() {
+        use ironrdp_svc::ChannelFlags;
+        use tokio::io::AsyncReadExt;
+
+        let frame = (0..100_000).map(|i| i as u8).collect::<Vec<_>>();
+        let fragments = dvc::encode_dvc_messages(
+            7, vec![Box::new(crate::gfx::RawGfxPdu(frame.clone()))], ChannelFlags::SHOW_PROTOCOL,
+        ).unwrap();
+        let expected = server_encode_svc_messages(fragments, 1004, 1001).unwrap();
+
+        // Backpressure on the first packet makes the second writer queue behind it.
+        let (tx, mut rx) = tokio::io::duplex(512);
+        let marker = b"other channel";
+        let write = async {
+            let mut transport = TokioFramed::new(tx);
+            let mut display = SharedWriter::new(&mut transport);
+            let mut other = display.clone();
+            let mut buffer = Vec::new();
+            let state = std::sync::Mutex::new(GfxState::new(64, 48, false));
+            let route = GfxRoute { channel_id: 7, drdynvc_id: 1004, user_channel_id: 1001 };
+            let (gfx, event) = tokio::join!(
+                biased;
+                write_gfx(&mut display, &mut buffer, &frame, route, &state),
+                other.write_all(marker),
+            );
+            gfx.unwrap();
+            event.unwrap();
+        };
+        let mut wire = Vec::new();
+        let (_, read) = tokio::join!(write, rx.read_to_end(&mut wire));
+        read.unwrap();
+        let pos = wire.windows(marker.len()).position(|w| w == marker).unwrap();
+        assert!(pos > 0 && pos < expected.len());
+        let mut cursor = ReadCursor::new(&wire[..pos]);
+        while !cursor.is_empty() {
+            let _: X224<SendDataIndication<'_>> = decode_cursor(&mut cursor).unwrap();
+        }
+        wire.drain(pos..pos + marker.len());
+        assert!(wire == expected, "GFX packet bytes changed");
+    }
+
+    #[tokio::test]
     async fn output_fps_counts_sent_frames_but_not_pointers_or_failed_writes() {
         let frames = [
             DisplayUpdate::GfxFrame(GfxFrameUpdate {
+                capture_ms: 0,
                 h264_data: Bytes::from_static(&[0, 0, 0, 1, 0x65, 0x88]),
                 width: 64, height: 48, enc_width: 64, enc_height: 48,
                 is_keyframe: true, avc444: false, h264_aux: None,
             }),
             DisplayUpdate::GfxUncompressed(GfxUncompressedUpdate {
+                capture_ms: 0,
                 rects: vec![UncompressedRect {
                     x: 0, y: 0, width: 64, height: 48,
                     pixel_data: Bytes::from([10, 20, 30, 255].repeat(64 * 48)),
@@ -1658,7 +2085,7 @@ mod tests {
                 let mut writer = TestWriter { fail, bytes: 0 };
                 let result = RdpServer::dispatch_display_update(
                     update.clone(), &mut writer, 1001, 1003, &mut vec![0; 4096],
-                    encoder, &state, Some(1004),
+                    encoder, &state, Some(GfxChannel { id: 1004, server: None }),
                 ).await;
                 assert_eq!(result.is_err(), fail);
                 assert_eq!(writer.bytes > 0, !fail);

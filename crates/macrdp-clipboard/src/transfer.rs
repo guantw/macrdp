@@ -67,12 +67,7 @@ impl FileTransferManager {
             if !meta.is_file() || meta.len() > self.max_file_size {
                 return false;
             }
-            files.push(FileDescriptor {
-                name: name.to_string_lossy().into_owned(),
-                file_size: Some(meta.len()),
-                attributes: None,
-                last_write_time: None,
-            });
+            files.push(FileDescriptor::new(name.to_string_lossy()).with_file_size(meta.len()));
             true
         });
         PackedFileList { files }
@@ -109,7 +104,7 @@ impl FileTransferManager {
                     FileContentsResponse::new_error(stream_id)
                 }
             }
-        } else if request.flags.contains(FileContentsFlags::DATA) {
+        } else if request.flags.contains(FileContentsFlags::RANGE) {
             match read_file_range(path, request.position, request.requested_size, self.max_file_size)
             {
                 Ok(data) => FileContentsResponse::new_data_response(stream_id, data),
@@ -174,7 +169,7 @@ impl FileTransferManager {
                     return None;
                 }
                 let remaining = (size - position).min(u64::from(CHUNK_SIZE));
-                (RequestKind::Data, FileContentsFlags::DATA, position, remaining as u32)
+                (RequestKind::Data, FileContentsFlags::RANGE, position, remaining as u32)
             }
         };
         let stream_id = self.next_stream_id;
@@ -183,7 +178,7 @@ impl FileTransferManager {
         tracing::info!(target: "clipboard_files", stream = stream_id, index, ?kind, offset = position,
             bytes = requested_size, "CLIPRDR prepared file contents request");
         Some(FileContentsRequest {
-            stream_id, index, flags, position, requested_size, data_id: None,
+            stream_id, index: index as i32, flags, position, requested_size, data_id: None,
         })
     }
 
@@ -336,7 +331,7 @@ mod tests {
         let request = FileContentsRequest {
             stream_id: 2,
             index: 0,
-            flags: FileContentsFlags::DATA,
+            flags: FileContentsFlags::RANGE,
             position: 2,
             requested_size: 3,
             data_id: None,
@@ -377,8 +372,10 @@ mod tests {
         let dir = temp_dir("incoming");
         let mut mgr = FileTransferManager::new(dir.clone(), 1024 * 1024);
 
-        let descriptor = |name: &str, file_size| FileDescriptor {
-            name: name.into(), file_size, attributes: None, last_write_time: None,
+        let descriptor = |name: &str, file_size| {
+            let mut file = FileDescriptor::new(name);
+            file.file_size = file_size;
+            file
         };
         mgr.set_incoming_descriptors(vec![
             descriptor("a.txt", Some(5)),
@@ -429,9 +426,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let size = u64::from(CHUNK_SIZE) + 2;
         let mut mgr = FileTransferManager::new(dir.path().to_owned(), size);
-        mgr.set_incoming_descriptors(vec![FileDescriptor {
-            name: "large.txt".into(), file_size: Some(size), attributes: None, last_write_time: None,
-        }]);
+        mgr.set_incoming_descriptors(vec![FileDescriptor::new("large.txt").with_file_size(size)]);
         let request = mgr.generate_contents_requests().remove(0);
         assert_eq!(request.requested_size, CHUNK_SIZE);
         let next = mgr.handle_contents_response(&FileContentsResponse::new_data_response(

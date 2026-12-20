@@ -8,7 +8,7 @@ anyhow = { workspace = true }
 tracing = { workspace = true }
 tokio = { workspace = true, features = ["sync", "rt"] }
 ironrdp-server = "0.10"
-ironrdp-rdpsnd = "0.7"
+ironrdp-rdpsnd = "0.12"
 macrdp-capture = { path = "../macrdp-capture" }
 socket2 = "0.6"
 

@@ -17,6 +17,7 @@ mod handler;
 #[cfg(feature = "helper")]
 mod helper;
 mod server;
+mod multitransport;
 mod sound;
 mod timing;
 mod audio_input;

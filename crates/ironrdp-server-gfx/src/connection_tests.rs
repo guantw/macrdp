@@ -189,6 +189,7 @@ impl NetworkClient for NoExternalNetwork {
     }
 }
 
+#[allow(deprecated)]
 fn client_config(nla: bool, username: &str, password: &str) -> Config {
     Config {
         desktop_size: ironrdp_connector::DesktopSize {
@@ -196,6 +197,26 @@ fn client_config(nla: bool, username: &str, password: &str) -> Config {
             height: 48,
         },
         desktop_scale_factor: 100,
+        monitor_layout: None,
+        desktop_physical_size: None,
+        desktop_orientation: None,
+        device_scale_factor: None,
+        monitor_extended_layout: None,
+        relative_mouse_input: true,
+        enable_standard_rdp_security: false,
+        connection_type: ironrdp_pdu::gcc::ConnectionType::Lan,
+        alternate_shell: String::new(),
+        work_dir: String::new(),
+        remote_application_mode: false,
+        rail_support_level: ironrdp_pdu::rdp::capability_sets::RailSupportLevel::empty(),
+        enable_audio_capture: false,
+        redirect_multiple_audio_devices: false,
+        audio_playback_mode: None,
+        dynamic_time_zone: None,
+        compression_type: None,
+        multitransport_flags: None,
+        support_dyn_vc_gfx_protocol: false,
+        rdp_version: ironrdp_pdu::gcc::RdpVersion::V10_7,
         enable_tls: true,
         enable_credssp: nla,
         credentials: ClientCredentials::UsernamePassword {
@@ -206,7 +227,7 @@ fn client_config(nla: bool, username: &str, password: &str) -> Config {
         domain: Some("CLIENT-PC".into()),
         client_build: 19045,
         client_name: "connection-test".into(),
-        keyboard_type: KeyboardType::IbmEnhanced,
+        keyboard_type: KeyboardType::IBM_ENHANCED,
         keyboard_subtype: 0,
         keyboard_functional_keys_count: 12,
         keyboard_layout: 0,
@@ -257,11 +278,9 @@ async fn authenticate_local_account(
         public_key,
         credentials.into(),
         credssp::CredSspMode::WithCredentials,
-        credssp::ClientMode::Negotiate(sspi::NegotiateConfig {
-            protocol_config: Box::<sspi::ntlm::NtlmConfig>::default(),
-            package_list: Some("!kerberos,!pku2u".into()),
-            client_computer_name: "localhost".into(),
-        }),
+        // The original domain-qualified local account case uses bare NTLM.
+        // Negotiate now adds a SPNEGO envelope and matches fully qualified principals.
+        credssp::ClientMode::Ntlm(sspi::ntlm::NtlmConfig::new("localhost".into())),
         "TERMSRV/localhost".into(),
     )?;
     let mut request = credssp::TsRequest::default();
@@ -274,7 +293,7 @@ async fn authenticate_local_account(
             credssp::ClientState::ReplyNeeded(message) => (message, false),
             credssp::ClientState::FinalMessage(message) => (message, true),
         };
-        let mut bytes = vec![0; usize::from(message.buffer_len())];
+        let mut bytes = vec![0; usize::from(message.buffer_len()?)];
         message.encode_ts_request(bytes.as_mut_slice())?;
         framed.write_all(&bytes).await?;
         if finished {
@@ -283,9 +302,14 @@ async fn authenticate_local_account(
         request = credssp::TsRequest::from_buffer(&framed.read_by_hint(&CredsspMessage).await?)?;
     }
     // The server selects HYBRID_EX, which sends an explicit result before MCS setup.
-    let bytes = framed
-        .read_exact(credssp::EARLY_USER_AUTH_RESULT_PDU_SIZE)
-        .await?;
+    #[derive(Debug)]
+    struct EarlyAuth;
+    impl ironrdp_pdu::PduHint for EarlyAuth {
+        fn find_size(&self, _: &[u8]) -> ironrdp_core::DecodeResult<Option<(bool, usize)>> {
+            Ok(Some((true, credssp::EARLY_USER_AUTH_RESULT_PDU_SIZE)))
+        }
+    }
+    let bytes = framed.read_by_hint(&EarlyAuth).await?;
     anyhow::ensure!(
         matches!(
             credssp::EarlyUserAuthResult::from_buffer(&bytes[..])?,
@@ -304,8 +328,7 @@ enum Expected {
     Frame,
 }
 
-#[tokio::test]
-async fn authenticated_sessions_deliver_frames_and_input_and_survive_failed_reconnects() {
+fn test_tls() -> (TlsAcceptor, Arc<rustls::ClientConfig>, Vec<u8>) {
     let certified = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let cert = certified.cert.der().clone();
     let public_key = certified.key_pair.public_key_raw().to_vec();
@@ -329,10 +352,16 @@ async fn authenticated_sessions_deliver_frames_and_input_and_survive_failed_reco
             .with_no_client_auth(),
     );
 
+    (TlsAcceptor::from(Arc::new(server_tls)), client_tls, public_key)
+}
+
+#[tokio::test]
+async fn authenticated_sessions_deliver_frames_and_input_and_survive_failed_reconnects() {
+    let (server_tls, client_tls, public_key) = test_tls();
     let observations = Arc::new(Observations::default());
     let mut server = RdpServer::builder()
         .with_addr(([127, 0, 0, 1], 0))
-        .with_hybrid(TlsAcceptor::from(Arc::new(server_tls)), public_key.clone())
+        .with_hybrid(server_tls, public_key.clone())
         .with_input_handler(TestInput(Arc::clone(&observations)))
         .with_display_handler(TestDisplay {
             observations: Arc::clone(&observations),
@@ -430,14 +459,14 @@ async fn authenticated_sessions_deliver_frames_and_input_and_survive_failed_reco
             if successful_connections == 1 && matches!(expected, Expected::Frame) {
                 // Raw surface bits let us compare the actual pixels across both redraws.
                 config.bitmap = Some(ironrdp_connector::BitmapConfig {
-                    lossy_compression: false, color_depth: 32,
+                    lossy_compression: false, color_depth: 32, drawing_orders: false,
                     codecs: ironrdp_pdu::rdp::capability_sets::BitmapCodecs(Vec::new()),
                 });
             }
             let mut connector = ClientConnector::new(config, stream.local_addr().unwrap());
             let mut framed = TokioFramed::new(stream);
             let mut negotiation = ironrdp_core::WriteBuf::new();
-            connector.step(&[], &mut negotiation).unwrap();
+            connector.step_no_input(&mut negotiation).unwrap();
             framed.write_all(negotiation.filled()).await.unwrap();
             let (_, reply) = framed.read_pdu().await.unwrap();
             let ironrdp_pdu::x224::X224(ironrdp_pdu::nego::ConnectionConfirm::Response { flags, .. }) =
@@ -445,7 +474,7 @@ async fn authenticated_sessions_deliver_frames_and_input_and_survive_failed_reco
             assert!(flags.contains(ironrdp_pdu::nego::ResponseFlags::EXTENDED_CLIENT_DATA_SUPPORTED),
                 "clients need this flag before they can send their monitor layout");
             negotiation.clear();
-            connector.step(&reply, &mut negotiation).unwrap();
+            connector.step(&reply, None, &mut negotiation).unwrap();
             let upgrade = connect_begin(&mut framed, &mut connector).await.unwrap();
             let stream = framed.into_inner_no_leftover();
             let tls = TlsConnector::from(Arc::clone(&client_tls))
@@ -468,7 +497,7 @@ async fn authenticated_sessions_deliver_frames_and_input_and_survive_failed_reco
                 // Exercise CS_MONITOR through the real TLS handshake. The stock
                 // connector only emits a single-screen request without this block.
                 let mut initial = ironrdp_core::WriteBuf::new();
-                connector.step(&[], &mut initial)?;
+                connector.step_no_input(&mut initial)?;
                 if let Some(count) = client_monitor_count {
                     let ClientConnectorState::BasicSettingsExchangeWaitResponse { connect_initial } =
                         &mut connector.state else { panic!("expected the initial GCC request") };
@@ -494,7 +523,7 @@ async fn authenticated_sessions_deliver_frames_and_input_and_survive_failed_reco
                     public_key.clone(),
                     None,
                 )
-                .await?)
+                .await?.into_connected()?)
             }
             .await;
 
@@ -549,7 +578,7 @@ async fn authenticated_sessions_deliver_frames_and_input_and_survive_failed_reco
                         let refresh = ShareDataPdu::RefreshRectangle(RefreshRectanglePdu {
                             areas_to_refresh: vec![InclusiveRectangle { left: 0, top: 0, right: 63, bottom: 47 }],
                         });
-                        ironrdp_connector::legacy::encode_share_data(result.user_channel_id, result.io_channel_id,
+                        ironrdp_pdu::rdp::headers::encode_share_data(result.user_channel_id, result.io_channel_id,
                             0, refresh, &mut request).unwrap();
                         framed.write_all(request.filled()).await.unwrap();
                         loop {
@@ -642,4 +671,159 @@ async fn authenticated_sessions_deliver_frames_and_input_and_survive_failed_reco
     assert_eq!(observations.live_displays.load(Ordering::SeqCst), 0);
     assert_eq!(observations.sessions_started.load(Ordering::SeqCst), 5);
     assert_eq!(observations.sessions_finished.load(Ordering::SeqCst), 5);
+}
+
+// A real client must still get graphics when UDP is declined or its port
+// is occupied. On a successful switch, the ACK must return on the tunnel.
+#[tokio::test]
+async fn reliable_graphics_and_tcp_fallback() -> Result<()> {
+    use ironrdp_connector::MultitransportResult;
+    use ironrdp_dvc::{pdu::SoftSyncTunnelType, DrdynvcClient};
+    use ironrdp_egfx::client::{GraphicsPipelineClient, GraphicsPipelineHandler};
+    use ironrdp_pdu::gcc::MultiTransportFlags as Mt;
+    use ironrdp_rdpeudp_tokio::{connect_udp, TunnelConfig, UdpTransportConfig};
+    use tokio::sync::mpsc;
+
+    struct Source(Option<mpsc::Receiver<DisplayUpdate>>);
+    #[async_trait::async_trait]
+    impl RdpServerDisplay for Source {
+        async fn size(&mut self) -> DesktopSize { DesktopSize { width: 64, height: 48 } }
+        async fn updates(&mut self) -> Result<Box<dyn RdpServerDisplayUpdates>> {
+            Ok(Box::new(Source(self.0.take())))
+        }
+    }
+    #[async_trait::async_trait]
+    impl RdpServerDisplayUpdates for Source {
+        async fn next_update(&mut self) -> Result<Option<DisplayUpdate>> {
+            Ok(self.0.as_mut().unwrap().recv().await)
+        }
+    }
+    struct Viewer(mpsc::Sender<DisplayUpdate>);
+    impl GraphicsPipelineHandler for Viewer {
+        fn on_capabilities_confirmed(&mut self, _: &ironrdp_egfx::pdu::CapabilitySet) {
+            self.0.try_send(DisplayUpdate::GfxUncompressed(crate::GfxUncompressedUpdate {
+                capture_ms: 0, width: 64, height: 48,
+                rects: vec![crate::UncompressedRect {
+                    x: 0, y: 0, width: 64, height: 48,
+                    pixel_data: Bytes::from((0..64*48*4).map(|x| (x % 251) as u8).collect::<Vec<_>>()),
+                }],
+            })).unwrap();
+        }
+    }
+
+    let (tls, client_tls, public_key) = test_tls();
+    #[derive(Clone, Copy, PartialEq)]
+    enum Path { Auto, Udp, Declined, NoTunnel, Occupied, Disabled }
+    for path in [Path::Auto, Path::Udp, Path::Declined, Path::NoTunnel, Path::Occupied, Path::Disabled] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let _block = if path == Path::Occupied { Some(tokio::net::UdpSocket::bind(address).await?) } else { None };
+        let (tx, rx) = mpsc::channel(1);
+        let mut server = RdpServer::builder()
+            .with_addr(address)
+            .with_hybrid(tls.clone(), public_key.clone())
+            .with_no_input()
+            .with_display_handler(Source(Some(rx)))
+            .build();
+        server.set_udp_enabled(path != Path::Disabled);
+        // Auto must deliver the first frame immediately on TCP even when
+        // both negotiations have succeeded.
+        server.set_prefer_udp(path != Path::Auto);
+        server.set_credentials(Some(Credentials {
+            username: "viewer".into(), password: "test-password".into(), domain: None,
+        }));
+        let gfx = server.gfx_state().clone();
+        let client = async {
+            let stream = TcpStream::connect(address).await?;
+            let mut config = client_config(true, "viewer", "test-password");
+            config.domain = None;
+            config.multitransport_flags = Some(Mt::TRANSPORT_TYPE_UDP_FECR | Mt::SOFT_SYNC_TCP_TO_UDP);
+            config.support_dyn_vc_gfx_protocol = true;
+            let mut dvc = DrdynvcClient::new().with_dynamic_channel(
+                GraphicsPipelineClient::new(Box::new(Viewer(tx)), None),
+            );
+            let tunnel = SoftSyncTunnelType::RELIABLE_UDP;
+            dvc.enable_soft_sync_tunnel(tunnel);
+            let mut connector = ClientConnector::new(config, stream.local_addr()?).with_static_channel(dvc);
+            let mut framed = TokioFramed::new(stream);
+            let upgrade = connect_begin(&mut framed, &mut connector).await?;
+            let tls = TlsConnector::from(Arc::clone(&client_tls))
+                .connect("localhost".try_into()?, framed.into_inner_no_leftover()).await?;
+            let mut framed = TokioFramed::new(tls);
+            let upgraded = mark_as_upgraded(upgrade, &mut connector);
+            let mut udp = None;
+            let mut offered = false;
+            let mut result = ironrdp_async::connect_finalize_with_multitransport(
+                upgraded, connector, &mut framed, &mut NoExternalNetwork,
+                "localhost".to_owned().into(), public_key.clone(), None,
+                async |request, soft_sync| {
+                    offered = true;
+                    assert!(soft_sync);
+                    // A positive response alone must never move the channel.
+                    if path == Path::NoTunnel {
+                        return Ok(MultitransportResult::Success);
+                    }
+                    if path == Path::Declined {
+                        return Ok(MultitransportResult::Failure(
+                            ironrdp_pdu::rdp::multitransport::MultitransportResponsePdu::E_ABORT,
+                        ));
+                    }
+                    let tunnel = TunnelConfig {
+                        request_id: request.request_id, security_cookie: request.security_cookie,
+                    };
+                    udp = Some(connect_udp(UdpTransportConfig::new(address, "localhost".into(), tunnel)).await.unwrap());
+                    Ok(MultitransportResult::Success)
+                },
+            ).await?.into_connected()?;
+            assert_eq!(offered, !matches!(path, Path::Occupied | Path::Disabled));
+            let mut received_cookie = false;
+            let id = result.static_channels.get_channel_id_by_type::<DrdynvcClient>().unwrap();
+            let svc = result.static_channels.get_by_channel_id_mut(id).unwrap();
+            loop {
+                let dvc = svc.channel_processor_downcast_mut::<DrdynvcClient>().unwrap();
+                if dvc.switched_to_tunnel(tunnel) {
+                    let udp = udp.as_mut().unwrap();
+                    let response = dvc.process_tunnel(tunnel, &udp.recv().await.unwrap())?;
+                    for message in response.messages() {
+                        udp.send(message.encode_unframed_pdu()?).await?;
+                    }
+                } else {
+                    let (action, pdu) = framed.read_pdu().await?;
+                    if action != Action::X224 { continue; }
+                    let data = ironrdp_pdu::mcs::decode_send_data_indication(&pdu)?;
+                    if data.channel_id != id {
+                        if let Ok(header) = ironrdp_pdu::rdp::headers::decode_share_data(data) {
+                            if let ShareDataPdu::SaveSessionInfo(info) = header.pdu {
+                                if let ironrdp_pdu::rdp::session_info::InfoData::LogonExtended(logon) = info.info_data {
+                                    received_cookie = logon.auto_reconnect.is_some();
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    let response = svc.process(data.user_data)?;
+                    if !response.is_empty() {
+                        let bytes = ironrdp_svc::client_encode_svc_messages(response, id, result.user_channel_id)?;
+                        framed.write_all(&bytes).await?;
+                    }
+                }
+                let dvc = svc.channel_processor_downcast_mut::<DrdynvcClient>().unwrap();
+                if dvc.get_dvc::<GraphicsPipelineClient>().is_some_and(|v| v.processor().total_frames_decoded() > 0) {
+                    assert_eq!(dvc.switched_to_tunnel(tunnel), path == Path::Udp);
+                    assert_eq!(received_cookie, path == Path::Udp);
+                    break;
+                }
+            }
+            while gfx.lock().unwrap().last_ack_frame == 0 { tokio::task::yield_now().await; }
+            Ok::<_, anyhow::Error>(())
+        };
+        let serve = async { server.run_connection(listener.accept().await?.0).await };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::select! {
+                r = client => r,
+                r = serve => anyhow::bail!("server stopped early: {r:?}"),
+            }
+        }).await??;
+    }
+    Ok(())
 }

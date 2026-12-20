@@ -15,5 +15,5 @@ tracing = { workspace = true }
 tempfile = "3"
 tokio = { workspace = true, features = ["sync"] }
 ironrdp-server = "0.10"
-ironrdp-cliprdr = "0.5"
-ironrdp-core = "0.1"
+ironrdp-cliprdr = "0.10"
+ironrdp-core = "0.3"

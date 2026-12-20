@@ -1,20 +1,31 @@
 use ironrdp_cliprdr::backend::{CliprdrBackend, CliprdrBackendFactory};
 use ironrdp_cliprdr::pdu::{
-    ClipboardGeneralCapabilityFlags as Caps, ClipboardPdu, FileContentsRequest, LockDataId,
+    Capabilities, ClipboardGeneralCapabilityFlags as Caps, ClipboardPdu, ClipboardProtocolVersion, FileContentsRequest,
+    FormatListResponse, LockDataId,
 };
-use ironrdp_cliprdr::CliprdrServer;
 use ironrdp_core::{decode, impl_as_any};
-use ironrdp_pdu::{gcc::ChannelName, PduResult};
+use ironrdp_pdu::{decode_err, gcc::ChannelName, PduResult};
 use ironrdp_svc::{ChannelFlags, CompressionCondition, SvcMessage, SvcProcessor, SvcServerProcessor};
 
 use crate::ServerEventSender;
 
 pub trait CliprdrServerFactory: CliprdrBackendFactory + ServerEventSender {}
 
+#[derive(Debug, PartialEq)]
+enum State {
+    Starting,
+    Ready,
+    Failed,
+}
+
+// The Mac backend owns file lists, locks, outstanding formats and stream IDs.
+// Use the wire PDUs directly so that a second file-transfer state machine cannot
+// acquire another lock or consume responses to our own queued requests.
 #[derive(Debug)]
 pub(crate) struct ClipboardChannel {
-    pub inner: CliprdrServer,
-    local_caps: Caps,
+    backend: Box<dyn CliprdrBackend>,
+    caps: Capabilities,
+    state: State,
     can_lock: bool,
     next_id: u32,
     pub active_id: Option<u32>,
@@ -23,12 +34,24 @@ pub(crate) struct ClipboardChannel {
 impl ClipboardChannel {
     pub fn new(backend: Box<dyn CliprdrBackend>) -> Self {
         Self {
-            local_caps: backend.client_capabilities(),
-            inner: CliprdrServer::new(backend),
+            caps: Capabilities::new(
+                ClipboardProtocolVersion::V2,
+                Caps::USE_LONG_FORMAT_NAMES | backend.client_capabilities(),
+            ),
+            backend,
+            state: State::Starting,
             can_lock: false,
             next_id: 1,
             active_id: None,
         }
+    }
+
+    pub fn ready(&self) -> bool {
+        self.state == State::Ready
+    }
+
+    pub fn uses_long_names(&self) -> bool {
+        self.caps.flags().contains(Caps::USE_LONG_FORMAT_NAMES)
     }
 
     pub fn lock_files(&mut self) -> Option<SvcMessage> {
@@ -39,22 +62,22 @@ impl ClipboardChannel {
         self.next_id = id.wrapping_add(1);
         self.active_id = Some(id);
         tracing::info!(target: "clipboard_files", id, "CLIPRDR locking client files");
-        Some(file_message(ClipboardPdu::LockData(LockDataId(id))))
+        Some(clipboard_message(ClipboardPdu::LockData(LockDataId(id))))
     }
 
     pub fn request_contents(&self, mut request: FileContentsRequest) -> SvcMessage {
         request.data_id = self.active_id;
-        file_message(ClipboardPdu::FileContentsRequest(request))
+        clipboard_message(ClipboardPdu::FileContentsRequest(request))
     }
 
     pub fn unlock_files(&mut self) -> Option<SvcMessage> {
         let id = self.active_id.take()?;
         tracing::info!(target: "clipboard_files", id, "CLIPRDR unlocking client files");
-        Some(file_message(ClipboardPdu::UnlockData(LockDataId(id))))
+        Some(clipboard_message(ClipboardPdu::UnlockData(LockDataId(id))))
     }
 }
 
-fn file_message(pdu: ClipboardPdu<'static>) -> SvcMessage {
+pub(crate) fn clipboard_message(pdu: ClipboardPdu<'static>) -> SvcMessage {
     SvcMessage::from(pdu).with_flags(ChannelFlags::SHOW_PROTOCOL)
 }
 
@@ -63,29 +86,59 @@ impl SvcServerProcessor for ClipboardChannel {}
 
 impl SvcProcessor for ClipboardChannel {
     fn channel_name(&self) -> ChannelName {
-        self.inner.channel_name()
+        ChannelName::from_static(b"cliprdr\0")
     }
 
     fn compression_condition(&self) -> CompressionCondition {
-        self.inner.compression_condition()
+        CompressionCondition::WhenRdpDataIsCompressed
+    }
+
+    fn max_message_size(&self) -> Option<usize> {
+        self.backend.max_message_size()
     }
 
     fn start(&mut self) -> PduResult<Vec<SvcMessage>> {
-        self.inner.start()
+        Ok(vec![
+            clipboard_message(ClipboardPdu::Capabilities(self.caps.clone())),
+            clipboard_message(ClipboardPdu::MonitorReady),
+        ])
     }
 
     fn process(&mut self, payload: &[u8]) -> PduResult<Vec<SvcMessage>> {
-        // ironrdp-cliprdr 0.5 reports local flags as negotiated. Read CB_CLIP_CAPS
-        // after SVC reassembly so a peer that did not advertise locking never gets it.
-        const CB_CLIP_CAPS: u16 = 0x0007;
-        if payload.starts_with(&CB_CLIP_CAPS.to_le_bytes()) {
-            if let Ok(ClipboardPdu::Capabilities(caps)) = decode(payload) {
-                self.can_lock = (self.local_caps & caps.flags())
-                    .contains(Caps::STREAM_FILECLIP_ENABLED | Caps::CAN_LOCK_CLIPDATA);
-                tracing::info!(target: "clipboard_files", flags = ?caps.flags(), can_lock = self.can_lock,
-                    "CLIPRDR client capabilities");
-            }
+        if self.state == State::Failed {
+            return Ok(Vec::new());
         }
-        self.inner.process(payload)
+        match decode::<ClipboardPdu<'_>>(payload).map_err(|e| decode_err!(e))? {
+            ClipboardPdu::Capabilities(caps) => {
+                self.caps.downgrade(&caps);
+                let flags = self.caps.flags();
+                self.can_lock = flags.contains(Caps::STREAM_FILECLIP_ENABLED | Caps::CAN_LOCK_CLIPDATA);
+                self.backend.on_process_negotiated_capabilities(flags);
+            }
+            ClipboardPdu::FormatList(list) => {
+                let formats = list.get_formats(self.uses_long_names())?;
+                if !self.ready() {
+                    self.state = State::Ready;
+                    self.backend.on_ready();
+                }
+                self.backend.on_remote_copy(&formats);
+                return Ok(vec![clipboard_message(ClipboardPdu::FormatListResponse(
+                    FormatListResponse::Ok,
+                ))]);
+            }
+            ClipboardPdu::FormatListResponse(FormatListResponse::Fail) => {
+                tracing::warn!("Client rejected clipboard formats");
+                self.state = State::Failed;
+            }
+            ClipboardPdu::MonitorReady => self.backend.on_request_format_list(),
+            ClipboardPdu::LockData(id) => self.backend.on_lock(id),
+            ClipboardPdu::UnlockData(id) => self.backend.on_unlock(id),
+            ClipboardPdu::FormatDataRequest(request) => self.backend.on_format_data_request(request),
+            ClipboardPdu::FormatDataResponse(response) => self.backend.on_format_data_response(response),
+            ClipboardPdu::FileContentsRequest(request) => self.backend.on_file_contents_request(request),
+            ClipboardPdu::FileContentsResponse(response) => self.backend.on_file_contents_response(response),
+            ClipboardPdu::FormatListResponse(FormatListResponse::Ok) | ClipboardPdu::TemporaryDirectory(_) => {}
+        }
+        Ok(Vec::new())
     }
 }

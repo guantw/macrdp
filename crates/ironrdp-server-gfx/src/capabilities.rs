@@ -2,9 +2,9 @@ use ironrdp_pdu::rdp::capability_sets::{self, GeneralExtraFlags, LargePointer, L
 
 use crate::{DesktopSize, RdpServerOptions};
 
-pub(crate) fn capabilities(opts: &RdpServerOptions, size: DesktopSize, refresh_rect: bool) -> Vec<capability_sets::CapabilitySet> {
+pub(crate) fn capabilities(opts: &RdpServerOptions, size: DesktopSize, refresh_rect: bool, reconnect: bool) -> Vec<capability_sets::CapabilitySet> {
     vec![
-        capability_sets::CapabilitySet::General(general_capabilities(refresh_rect)),
+        capability_sets::CapabilitySet::General(general_capabilities(refresh_rect, reconnect)),
         capability_sets::CapabilitySet::Bitmap(bitmap_capabilities(&size)),
         capability_sets::CapabilitySet::Order(order_capabilities()),
         capability_sets::CapabilitySet::SurfaceCommands(surface_capabilities()),
@@ -17,9 +17,11 @@ pub(crate) fn capabilities(opts: &RdpServerOptions, size: DesktopSize, refresh_r
     ]
 }
 
-fn general_capabilities(refresh_rect_support: bool) -> capability_sets::General {
+fn general_capabilities(refresh_rect_support: bool, reconnect: bool) -> capability_sets::General {
+    let mut extra_flags = GeneralExtraFlags::FASTPATH_OUTPUT_SUPPORTED;
+    extra_flags.set(GeneralExtraFlags::AUTORECONNECT_SUPPORTED, reconnect);
     capability_sets::General {
-        extra_flags: GeneralExtraFlags::FASTPATH_OUTPUT_SUPPORTED,
+        extra_flags,
         refresh_rect_support,
         // Lets the client send Suppress Output when minimized (server stops encoding).
         suppress_output_support: true,

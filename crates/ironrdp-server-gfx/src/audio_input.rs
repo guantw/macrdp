@@ -2,8 +2,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ironrdp_core::{
-    decode, encode_vec, impl_as_any, Decode, Encode, EncodeResult, ReadCursor, WriteCursor,
+    encode_vec, impl_as_any, Decode, Encode, EncodeResult, ReadCursor, WriteCursor,
 };
+#[cfg(test)]
 use ironrdp_dvc::pdu::DrdynvcClientPdu;
 use ironrdp_dvc::{DrdynvcServer, DvcEncode, DvcMessage, DvcProcessor, DvcServerProcessor};
 use ironrdp_pdu::{gcc::ChannelName, PduResult};
@@ -325,10 +326,8 @@ impl DvcProcessor for InputChannel {
 
 impl DvcServerProcessor for InputChannel {}
 
-/// The transport handles fragmentation. Its current version does not notify
-/// a dynamic channel when only that channel closes, so forward that event.
 pub(crate) struct AudioInputDvc {
-    transport: DrdynvcServer,
+    pub(crate) transport: DrdynvcServer,
     input: InputChannel,
 }
 
@@ -394,14 +393,7 @@ impl SvcProcessor for AudioInputDvc {
         self.transport.start()
     }
     fn process(&mut self, payload: &[u8]) -> PduResult<Vec<SvcMessage>> {
-        let response = self.transport.process(payload)?;
-        // Only decode a CLOSE command a second time, never graphics or audio data.
-        if payload.first().is_some_and(|header| header >> 4 == 4) {
-            if let Ok(DrdynvcClientPdu::Close(close)) = decode(payload) {
-                self.input.close(close.channel_id());
-            }
-        }
-        Ok(response)
+        self.transport.process(payload)
     }
 }
 

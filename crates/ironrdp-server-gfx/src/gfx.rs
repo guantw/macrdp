@@ -1,17 +1,21 @@
 //! RDPGFX (Graphics Pipeline) DVC handler
 
+mod delivery;
+pub use delivery::{DeliveryHistory, DeliveryQuality};
+
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use ironrdp_core::{encode_vec, impl_as_any, Encode, WriteCursor, EncodeResult};
 use ironrdp_dvc::{DvcEncode, DvcProcessor, DvcServerProcessor};
 use ironrdp_graphics::rdp6::{BgrAChannels, BitmapStreamEncoder};
-use ironrdp_pdu::geometry::InclusiveRectangle;
-use ironrdp_pdu::rdp::vc::dvc::gfx::{
+use ironrdp_pdu::geometry::ExclusiveRectangle;
+use ironrdp_egfx::pdu::{
     Avc420BitmapStream, Avc444BitmapStream, CapabilitiesConfirmPdu, CapabilitiesV10Flags,
     CapabilitiesV103Flags, CapabilitiesV104Flags, CapabilitiesV107Flags, CapabilitiesV81Flags,
-    CapabilitySet, ClientPdu, Codec1Type, CreateSurfacePdu, EndFramePdu, Encoding,
+    CapabilitySet, GfxPdu, Codec1Type, CreateSurfacePdu, EndFramePdu, Encoding,
     MapSurfaceToOutputPdu, PixelFormat as GfxPixelFormat, QuantQuality, QueueDepth, ResetGraphicsPdu,
-    ServerPdu, StartFramePdu, Timestamp,
+    StartFramePdu, Timestamp,
 };
 use ironrdp_pdu::gcc::{Monitor, MonitorFlags};
 use ironrdp_pdu::rdp::capability_sets::LargePointerSupportFlags;
@@ -20,7 +24,10 @@ use ironrdp_pdu::{decode, encode_err, pdu_other_err, PduResult};
 type DvcMessage = ironrdp_dvc::DvcMessage;
 use tracing::{debug, info, warn};
 
+use crate::timing::{host_ms, Timings};
 use crate::display::{GfxFrameUpdate, GfxUncompressedUpdate, UncompressedRect};
+
+pub(crate) const GFX_BATCH_BYTES: usize = 16 * 1024;
 
 /// GFX channel name as defined by RDP spec
 pub const GFX_CHANNEL_NAME: &str = "Microsoft::Windows::RDS::Graphics";
@@ -147,7 +154,7 @@ fn unwrap_zgfx(data: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-fn make_dvc_message(pdu: &ServerPdu) -> PduResult<DvcMessage> {
+fn make_dvc_message(pdu: &GfxPdu) -> PduResult<DvcMessage> {
     let data = encode_vec(pdu).map_err(|e| encode_err!(e))?;
     let wrapped = wrap_zgfx(&data);
     Ok(Box::new(RawGfxPdu(wrapped)))
@@ -155,48 +162,6 @@ fn make_dvc_message(pdu: &ServerPdu) -> PduResult<DvcMessage> {
 
 /// Size of the slot ring used for frame RTT tracking (power of two, indexed by `frame_id & MASK`).
 const SEND_TIME_SLOTS: usize = 128;
-
-/// Lenient RDPGFX_CAPS_ADVERTISE parser (MS-RDPEGFX 2.2.3.1 / 2.2.1.1).
-///
-/// `CapabilitiesAdvertisePdu::decode` rejects the whole PDU when any
-/// RDPGFX_CAPSET carries a version unknown to ironrdp-pdu 0.7 (anything newer
-/// than 0xA0702 — e.g. V10_8+ sent by recent mstsc / MRD / Android clients).
-/// We walk the wire format ourselves: `capsSetCount: u16`, then per set
-/// `version: u32, capsDataLength: u32, capsData[capsDataLength]`, decoding each
-/// set on its own and skipping those ironrdp cannot parse.
-///
-/// `data` starts at the RDPGFX_HEADER. Returns `(known_sets, skipped_count)`.
-fn parse_caps_advertise_lenient(data: &[u8]) -> Option<(Vec<CapabilitySet>, usize)> {
-    const HEADER: usize = 8; // cmdId u16 + flags u16 + pduLength u32
-    const CAPSET_HEADER: usize = 8; // version u32 + capsDataLength u32
-    if data.len() < HEADER + 2 || u16::from_le_bytes([data[0], data[1]]) != 0x12 {
-        return None;
-    }
-    let count = u16::from_le_bytes([data[HEADER], data[HEADER + 1]]) as usize;
-    let mut off = HEADER + 2;
-    let mut known = Vec::with_capacity(count);
-    let mut skipped = 0;
-    for _ in 0..count {
-        if off + CAPSET_HEADER > data.len() {
-            break;
-        }
-        let version = u32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]);
-        let len = u32::from_le_bytes([data[off + 4], data[off + 5], data[off + 6], data[off + 7]]) as usize;
-        let end = off.checked_add(CAPSET_HEADER)?.checked_add(len)?;
-        if end > data.len() {
-            break;
-        }
-        match decode::<CapabilitySet>(&data[off..end]) {
-            Ok(cap) => known.push(cap),
-            Err(e) => {
-                debug!(version = format_args!("{version:#x}"), len, "GFX: skipping unparseable capset: {e}");
-                skipped += 1;
-            }
-        }
-        off = end;
-    }
-    Some((known, skipped))
-}
 
 /// Human-readable `version(flags)` summary of a capability set, for logs.
 fn describe_cap(cap: &CapabilitySet) -> String {
@@ -212,8 +177,57 @@ fn describe_cap(cap: &CapabilitySet) -> String {
         CapabilitySet::V10_6 { flags } => format!("V10_6({:#x})", flags.bits()),
         CapabilitySet::V10_6Err { flags } => format!("V10_6Err({:#x})", flags.bits()),
         CapabilitySet::V10_7 { flags } => format!("V10_7({:#x})", flags.bits()),
-        CapabilitySet::Unknown(data) => format!("Unknown({} bytes)", data.len()),
+        CapabilitySet::V12_1 { .. } | CapabilitySet::V12_2 { .. } => "V12".to_owned(),
     }
+}
+
+#[derive(Debug, Default)]
+pub struct TransportSample {
+    /// Payload and elapsed time between matching frame ACKs, across ticks.
+    pub acked_payload: Option<(u64, Duration)>,
+    /// A fresh, matched RDP bandwidth response for this graphics path.
+    pub probe_bps: Option<u32>,
+    pub writes: u32,
+    pub busy: Duration,
+    pub delivered_bytes: u64,
+    pub video_bytes: u64,
+    pub payload_bytes: u64,
+    pub audio_bytes: u64,
+    pub queue_ms: f64,
+    /// Newly acknowledged reliable UDP data, including tunnel framing.
+    pub udp_bytes: Option<u64>,
+    /// Time within busy spent waiting for the TCP send queue to drain.
+    pub blocked: Duration,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DeliveryState {
+    #[default]
+    Assessing,
+    Healthy,
+    Tight,
+    Unstable,
+    Stalled,
+    Recovering,
+}
+
+/// Snapshot published by the video controller alongside its pacing decision.
+#[derive(Debug, Clone, Copy)]
+pub struct BandwidthReport {
+    /// Recent stalls can coexist with a lower bound measured several seconds ago.
+    pub evaluated_at: Instant,
+    pub sampled_at: Instant,
+    pub available_bps: Option<u32>,
+    pub lower_bound: bool,
+    pub demand_bps: u32,
+    pub ceiling_bps: u32,
+    pub target_fps: u32,
+    pub state: DeliveryState,
+}
+
+impl BandwidthReport {
+    /// Older samples remain useful as history, not as current capacity.
+    pub const FRESH: Duration = Duration::from_secs(15);
 }
 
 /// Shared state between GfxHandler and the server
@@ -240,11 +254,14 @@ pub struct GfxState {
     pub last_ack_frame: u32,
     /// Network quality estimate (0.0 = congested, 1.0 = excellent)
     pub network_quality: f32,
-    /// Send timestamps for RTT calculation: fixed ring indexed by `frame_id % SEND_TIME_SLOTS`,
-    /// each slot stores `(frame_id, send_instant)` so stale entries are detected on lookup.
-    pub frame_send_times: [Option<(u32, std::time::Instant)>; SEND_TIME_SLOTS],
+    /// Frame ID, send time and payload size. An ACK can arrive after the
+    /// next frame has been prepared, or after its slot has been reused.
+    frame_send_times: [Option<(u32, Instant, u32)>; SEND_TIME_SLOTS],
     /// Smoothed time from preparing an encoded frame to its RDP acknowledgement.
     pub rtt_ewma_ms: f64,
+    frame_base_ms: Option<f64>,
+    base_since: Instant,
+    next_base_ms: Option<f64>,
     #[cfg(target_os = "macos")]
     pub(crate) metrics_fd: std::sync::Weak<std::os::fd::OwnedFd>,
     /// Last frame encode time in ms
@@ -258,6 +275,23 @@ pub struct GfxState {
     /// Total bytes sent
     pub total_bytes_sent: u64,
     bytes_since_sample: u64,
+    pub(crate) transport: TransportSample,
+    last_payload_ack: Option<Instant>,
+    pub bandwidth: Option<BandwidthReport>,
+    pub delivery: DeliveryHistory,
+    first_udp_frame: Option<u32>,
+    udp_delivered: u64,
+    udp: Option<Arc<crate::multitransport::Feedback>>,
+    last_written: Option<Instant>,
+    timing_start: Instant,
+    write_intervals: Timings,
+    capture_ages: Timings,
+    #[cfg(target_os = "macos")]
+    queued_bytes: u32,
+    pub(crate) audio_active: bool,
+    /// The encoder target sizes interleavable batches, never a send deadline.
+    video_rate_bps: u32,
+    frame_period: Duration,
     /// Completed display frame writes per second in the latest metrics interval.
     /// Includes GFX and bitmap frames, excludes pointer updates.
     pub output_fps: u32,
@@ -316,6 +350,9 @@ impl GfxState {
             network_quality: 1.0,
             frame_send_times: [None; SEND_TIME_SLOTS],
             rtt_ewma_ms: 0.0,
+            frame_base_ms: None,
+            base_since: Instant::now(),
+            next_base_ms: None,
             #[cfg(target_os = "macos")]
             metrics_fd: std::sync::Weak::new(),
             last_encode_ms: 0.0,
@@ -325,6 +362,22 @@ impl GfxState {
             last_frame_bytes: 0,
             total_bytes_sent: 0,
             bytes_since_sample: 0,
+            transport: TransportSample::default(),
+            last_payload_ack: None,
+            bandwidth: None,
+            delivery: DeliveryHistory::default(),
+            first_udp_frame: None,
+            udp_delivered: 0,
+            udp: None,
+            last_written: None,
+            timing_start: Instant::now(),
+            write_intervals: Timings::default(),
+            capture_ages: Timings::default(),
+            #[cfg(target_os = "macos")]
+            queued_bytes: 0,
+            audio_active: false,
+            video_rate_bps: 0,
+            frame_period: Duration::ZERO,
             output_fps: 0,
             output_bitrate_kbps: 0,
             frames_since_sample: 0,
@@ -351,7 +404,7 @@ impl GfxState {
     /// Kernel-smoothed TCP round-trip time for this session, independent of
     /// frame acknowledgements and encoding. Darwin reports tcpi_srtt in ms.
     #[cfg(target_os = "macos")]
-    pub fn tcp_rtt_ms(&self) -> Option<f64> {
+    fn tcp_info(&self) -> Option<libc::tcp_connection_info> {
         use std::os::fd::AsRawFd;
 
         let fd = self.metrics_fd.upgrade()?;
@@ -369,7 +422,132 @@ impl GfxState {
                 &mut len,
             )
         };
-        (result == 0 && info.tcpi_srtt > 0).then_some(f64::from(info.tcpi_srtt))
+        (result == 0).then_some(info)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn tcp_rtt_ms(&self) -> Option<f64> {
+        let rtt = self.tcp_info()?.tcpi_srtt;
+        (rtt > 0).then_some(f64::from(rtt))
+    }
+
+    pub fn set_video_rate(&mut self, bps: u32, fps: u32) {
+        self.video_rate_bps = bps;
+        self.frame_period = Duration::from_secs_f64(1.0 / f64::from(fps.max(1)));
+    }
+
+    pub fn udp_graphics(&self) -> bool {
+        self.udp.is_some()
+    }
+
+    pub(crate) fn transport_closed(&mut self) {
+        self.udp = None;
+        self.bandwidth = None;
+        self.delivery = DeliveryHistory::default();
+    }
+
+    pub(crate) fn tcp_loss(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        if let Some(tcp) = self.tcp_info() {
+            return tcp.tcpi_txretransmitbytes > 0 || tcp.tcpi_rxoutoforderbytes > 0;
+        }
+        false
+    }
+
+    pub fn network_rtt_ms(&self) -> Option<f64> {
+        if let Some(path) = &self.udp {
+            let rtt = path.0.lock().unwrap().srtt;
+            return (!rtt.is_zero()).then(|| rtt.as_secs_f64() * 1000.0);
+        }
+        self.tcp_rtt_ms()
+    }
+
+    /// A repaired UDP packet can hold one extra RTT of ordered DVC data.
+    fn udp_ack_budget(baseline: Duration) -> Duration {
+        baseline + (baseline + Duration::from_millis(8)).min(Duration::from_millis(60))
+    }
+
+    /// Bound the flight by the unloaded path, not the most recent queue.
+    pub fn ack_budget_ms(&self) -> f64 {
+        if let Some(path) = &self.udp {
+            let baseline = path.0.lock().unwrap().baseline;
+            if !baseline.is_zero() {
+                return Self::udp_ack_budget(baseline).as_secs_f64() * 1000.0;
+            }
+        }
+        self.frame_base_ms.unwrap_or_else(|| self.tcp_rtt_ms().unwrap_or_default())
+    }
+
+    pub(crate) fn batch_bytes(&self) -> usize {
+        if !self.audio_active || self.video_rate_bps == 0 { return GFX_BATCH_BYTES; }
+        // One 10 ms audio period, rounded up to at least one complete SVC packet.
+        (self.video_rate_bps as usize / 800).clamp(2048, GFX_BATCH_BYTES)
+    }
+
+    /// Limit queued video by delivery time as well as frame count.
+    pub fn frame_backlogged(&self, max_pending: u32) -> bool {
+        if self.pending_acks > max_pending { return true; }
+        if self.acks_suspended { return false; }
+        if let Some(path) = &self.udp {
+            // Enqueue is nearly instant on a reliable tunnel. Keep a flight
+            // open, but don't put six large frames behind a slow frame ACK.
+            if self.pending_acks < 2 { return false; }
+            let feedback = *path.0.lock().unwrap();
+            let flight = feedback.baseline;
+            let budget = Self::udp_ack_budget(flight);
+            if feedback.delivery_bps == 0 || flight.is_zero()
+                || self.frame_period * self.pending_acks < flight { return false; }
+            let mut outstanding = 0;
+            // Absorb the same two periods of jitter as the rate controller.
+            let deadline = budget + self.frame_period * 2;
+            let mut slow = self.rtt_ewma_ms > deadline.as_secs_f64() * 1000.0;
+            for &(id, sent, bytes) in self.frame_send_times.iter().flatten() {
+                if id > self.last_ack_frame {
+                    outstanding += u64::from(bytes);
+                    slow |= sent.elapsed() > deadline;
+                }
+            }
+            // Before the first slow ACK arrives, allow an extra flight for
+            // rate probing, but bound a sudden jump in bytes per frame.
+            let allowance = if slow { budget } else { deadline * 2 };
+            return outstanding > (feedback.delivery_bps as f64 * allowance.as_secs_f64() / 8.0) as u64;
+        }
+        if !self.audio_active { return false; }
+        // A large first IDR can occupy several RTTs. Do not use its ACK
+        // as permission to queue more video in front of the next sound.
+        let frame_ms = self.frame_period.as_secs_f64() * 1000.0;
+        let network = self.tcp_rtt_ms().unwrap_or(0.0);
+        let budget = (network + frame_ms * 2.0).max(100.0);
+        if self.rtt_ewma_ms <= budget { return false; }
+        // Drain to a single outstanding frame if one response already
+        // consumes the entire audio budget.
+        self.pending_acks >= if self.rtt_ewma_ms >= 2.0 * budget { 1 } else { 2 }
+    }
+
+    pub(crate) fn begin_udp(&mut self, path: Arc<crate::multitransport::Feedback>) {
+        self.udp_delivered = path.0.lock().unwrap().delivered;
+        self.udp = Some(path);
+        self.frame_base_ms = None;
+        self.next_base_ms = None;
+        self.base_since = Instant::now();
+        // The writer chooses the path after preparing this frame.
+        self.first_udp_frame = Some(self.frame_id);
+        self.transport = TransportSample::default();
+        self.last_payload_ack = None;
+        self.bandwidth = None;
+        self.delivery = DeliveryHistory::default();
+    }
+
+    /// Darwin's send buffer includes bytes already in flight. Allow one
+    /// flight window plus a single batch, leaving the next slot for sound.
+    pub fn video_backlogged(&self) -> bool {
+        if self.first_udp_frame.is_some() || !self.audio_active { return false; }
+        #[cfg(target_os = "macos")]
+        if let Some(info) = self.tcp_info() {
+            let flight = info.tcpi_snd_cwnd.min(info.tcpi_snd_wnd);
+            return info.tcpi_snd_sbbytes >= flight.saturating_add(self.batch_bytes() as u32);
+        }
+        false
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -379,9 +557,87 @@ impl GfxState {
 
     /// Called only after all bytes of a display frame have been written successfully.
     pub fn record_frame_sent(&mut self) {
+        self.record_payload(self.last_frame_bytes);
+    }
+
+    fn record_payload(&mut self, bytes: u32) {
         self.frames_since_sample += 1;
-        self.total_bytes_sent += u64::from(self.last_frame_bytes);
-        self.bytes_since_sample += u64::from(self.last_frame_bytes);
+        self.total_bytes_sent += u64::from(bytes);
+        self.bytes_since_sample += u64::from(bytes);
+    }
+
+    pub(crate) fn record_video_timing(&mut self, capture_ms: u64) {
+        if !tracing::enabled!(target: "macrdp_perf", tracing::Level::DEBUG) { return; }
+        let now = Instant::now();
+        if let Some(prev) = self.last_written.replace(now) {
+            self.write_intervals.add(now.duration_since(prev));
+        }
+        // CoreGraphics fallback uses wall time. Only compare host-clock
+        // samples, and never assign the age of a later frame to a cached IDR.
+        if capture_ms != 0 {
+            if let Some(age) = host_ms().checked_sub(capture_ms) {
+                self.capture_ages.add(Duration::from_millis(age));
+            }
+        }
+        if now.duration_since(self.timing_start) >= Duration::from_secs(5) {
+            debug!(target: "macrdp_perf", "Video p50/p95/max, capture to write {}, write interval including idle {}",
+                self.capture_ages.report(), self.write_intervals.report());
+            self.timing_start = now;
+        }
+    }
+
+    /// Measure actual GFX writer occupancy separately from client response time.
+    pub(crate) fn record_gfx_write(&mut self, elapsed: Duration, wire_bytes: usize, blocked: Duration) {
+        self.transport.blocked += blocked;
+        self.transport.video_bytes += wire_bytes as u64;
+        self.transport.payload_bytes += u64::from(self.last_frame_bytes);
+        self.transport.busy += elapsed;
+        self.transport.writes += 1;
+    }
+
+    /// Keep RDP byte accounting independent of the GUI ticker. A growing
+    /// TCP queue is not delivered capacity, even if every write succeeded.
+    pub fn take_transport_sample(&mut self) -> TransportSample {
+        let mut sample = std::mem::take(&mut self.transport);
+        if !self.acks_suspended && self.pending_acks > 0 {
+            sample.queue_ms = (self.rtt_ewma_ms - self.ack_budget_ms()).max(0.0);
+        }
+        if self.first_udp_frame.is_some() {
+            // RDPEUDP sends complete when queued. Use client acknowledgements
+            // for delivered payload, never the TCP audio socket's send queue.
+            sample.video_bytes = sample.payload_bytes;
+            if self.acks_suspended {
+                sample.delivered_bytes = sample.payload_bytes;
+            }
+            sample.delivered_bytes += sample.audio_bytes;
+            if let Some(path) = &self.udp {
+                let udp = *path.0.lock().unwrap();
+                sample.udp_bytes = Some(udp.delivered - self.udp_delivered);
+                self.udp_delivered = udp.delivered;
+                debug!(target: "macrdp_perf", sent = sample.payload_bytes, acked = sample.delivered_bytes - sample.audio_bytes,
+                    transport = sample.udp_bytes, inflight = udp.bytes_in_flight, window = udp.window,
+                    retransmits = udp.retransmits, delivery_bps = udp.delivery_bps, "UDP video window");
+            }
+            return sample;
+        }
+        // Client ACKs see queues beyond the kernel (a tunnel or gateway).
+        let acked = sample.delivered_bytes;
+        sample.delivered_bytes = sample.video_bytes + sample.audio_bytes;
+        #[cfg(target_os = "macos")]
+        if let Some(info) = self.tcp_info() {
+            let growth = info.tcpi_snd_sbbytes.saturating_sub(self.queued_bytes);
+            sample.delivered_bytes = sample.delivered_bytes.saturating_sub(u64::from(growth));
+            self.queued_bytes = info.tcpi_snd_sbbytes;
+            debug!(target: "macrdp_perf", sent = sample.video_bytes, payload = sample.payload_bytes,
+                audio = sample.audio_bytes, acked, writes = sample.writes,
+                buffered = info.tcpi_snd_sbbytes, growth, cwnd = info.tcpi_snd_cwnd,
+                window = info.tcpi_snd_wnd, retransmitted = info.tcpi_txretransmitbytes,
+                "TCP video window");
+        }
+        if acked > 0 && !self.acks_suspended && sample.queue_ms > 0.0 {
+            sample.delivered_bytes = sample.delivered_bytes.min(acked + sample.audio_bytes);
+        }
+        sample
     }
 
     pub fn record_encode_duration(&mut self, ms: f64) {
@@ -402,6 +658,24 @@ impl GfxState {
         let elapsed = now.duration_since(self.fps_sample_at).as_secs_f64();
         self.output_fps = (self.frames_since_sample as f64 / elapsed).round() as u32;
         self.output_bitrate_kbps = (self.bytes_since_sample as f64 * 8.0 / (elapsed * 1000.0)) as u64;
+        if let Some(report) = self.bandwidth {
+            let delay = self.rtt_ewma_ms - self.ack_budget_ms();
+            // FPS totals span a reconnect, while delivery evidence must come
+            // from this connection. The byte counter resets with the session.
+            let frames = if self.total_bytes_sent == 0 { 0 } else { self.frames_since_sample };
+            self.delivery.sample(report, frames, self.pending_acks, delay, now);
+        }
+        if self.frame_id != 0 && tracing::enabled!(target: "macrdp_perf", tracing::Level::DEBUG) {
+            debug!(target: "macrdp_perf",
+                route = if self.udp_graphics() { "udp" } else { "tcp" },
+                width = self.width, height = self.height, audio = self.audio_active,
+                fps = self.output_fps, kbps = self.output_bitrate_kbps, target_bps = self.video_rate_bps,
+                frames = self.frames_since_sample, payload = self.bytes_since_sample,
+                encode_ms = self.encode_ms_since_sample / f64::from(self.encodes_since_sample.max(1)),
+                net_ms = self.network_rtt_ms(), ack_ms = self.rtt_ewma_ms, base_ms = self.ack_budget_ms(),
+                pending = self.pending_acks, suspended = self.acks_suspended, "Video output"
+            );
+        }
         self.frames_since_sample = 0;
         self.bytes_since_sample = 0;
         self.fps_sample_at = now;
@@ -426,7 +700,9 @@ impl GfxState {
         }
         let now = std::time::Instant::now();
         self.last_frame_time = Some(now);
-        self.frame_send_times[self.frame_id as usize % SEND_TIME_SLOTS] = Some((self.frame_id, now));
+        let index = self.frame_id as usize % SEND_TIME_SLOTS;
+        let bytes = if self.acks_suspended { 0 } else { self.last_frame_bytes };
+        self.frame_send_times[index] = Some((self.frame_id, now, bytes));
         self.frame_id
     }
 
@@ -434,6 +710,8 @@ impl GfxState {
     /// the backlog must not keep growing (display skips frames on `pending_acks`).
     pub fn suspend_acks(&mut self) {
         self.acks_suspended = true;
+        self.last_payload_ack = None;
+        self.transport.acked_payload = None;
         self.pending_acks = 0;
     }
 
@@ -447,15 +725,28 @@ impl GfxState {
 
         // Calculate RTT from send timestamp
         let slot = &mut self.frame_send_times[ack_frame_id as usize % SEND_TIME_SLOTS];
-        let send_time = match *slot {
-            Some((id, t)) if id == ack_frame_id => {
-                *slot = None;
-                Some(t)
+        if let Some((_, send_time, bytes)) = slot.take_if(|(id, _, _)| *id == ack_frame_id) {
+            let now = Instant::now();
+            if bytes != 0 && self.first_udp_frame.is_none_or(|first| ack_frame_id >= first) {
+                self.transport.delivered_bytes += u64::from(bytes);
+                if let Some(prev) = self.last_payload_ack.replace(now) {
+                    let (payload, span) = self.transport.acked_payload.get_or_insert_default();
+                    *payload += u64::from(bytes);
+                    *span += now.duration_since(prev);
+                }
+                if self.first_udp_frame.is_some() { self.record_payload(bytes); }
             }
-            _ => None,
-        };
-        if let Some(send_time) = send_time {
-            let rtt_ms = send_time.elapsed().as_secs_f64() * 1000.0;
+            let rtt_ms = now.duration_since(send_time).as_secs_f64() * 1000.0;
+            if self.first_udp_frame.is_none() {
+                // Two adjoining minima allow a changed route to replace a
+                // stale baseline without learning every individual stall.
+                if self.base_since.elapsed() >= Duration::from_secs(5) {
+                    self.frame_base_ms = self.next_base_ms.take();
+                    self.base_since = Instant::now();
+                }
+                self.next_base_ms = Some(self.next_base_ms.unwrap_or(rtt_ms).min(rtt_ms));
+                self.frame_base_ms = Some(self.frame_base_ms.unwrap_or(rtt_ms).min(rtt_ms));
+            }
             // EWMA with alpha=0.2 for smooth averaging
             if self.rtt_ewma_ms == 0.0 {
                 self.rtt_ewma_ms = rtt_ms;
@@ -584,13 +875,13 @@ impl GfxHandler {
         // payload being packetized here, including only the aux view sent below.
         state.last_frame_bytes = (frame.h264_data.len() + aux_len) as u32;
         let frame_id = state.next_frame_id();
-        push_pdu(&mut out, &ServerPdu::StartFrame(StartFramePdu {
+        push_pdu(&mut out, &GfxPdu::StartFrame(StartFramePdu {
             timestamp: Timestamp { milliseconds: 0, seconds: 0, minutes: 0, hours: 0 },
             frame_id,
         }))?;
 
         // RDPGFX_RECT16 exclusive bound = visible crop (also used as destination rect)
-        let rect = InclusiveRectangle { left: 0, top: 0, right: frame.width, bottom: frame.height };
+        let rect = ExclusiveRectangle { left: 0, top: 0, right: frame.width, bottom: frame.height };
         let qq = QuantQuality { quantization_parameter: 22, progressive: false, quality: 100 };
 
         // Choose AVC444 or AVC420 path based on the frame and negotiated caps. Without client
@@ -635,7 +926,7 @@ impl GfxHandler {
             }
         }
 
-        push_pdu(&mut out, &ServerPdu::EndFrame(EndFramePdu { frame_id }))?;
+        push_pdu(&mut out, &GfxPdu::EndFrame(EndFramePdu { frame_id }))?;
 
         debug!(
             frame_id,
@@ -667,7 +958,7 @@ impl GfxHandler {
 
         // Committed by `next_frame_id()` below, once the on-wire bitmap size is known.
         let frame_id = state.frame_id + 1;
-        if let Err(e) = push_pdu(&mut out, &ServerPdu::StartFrame(StartFramePdu {
+        if let Err(e) = push_pdu(&mut out, &GfxPdu::StartFrame(StartFramePdu {
             timestamp: Timestamp { milliseconds: 0, seconds: 0, minutes: 0, hours: 0 },
             frame_id,
         })) {
@@ -678,7 +969,7 @@ impl GfxHandler {
         let mut planar = Vec::new();
         let mut bitmap_bytes = 0usize;
         for rect in &update.rects {
-            let dest = InclusiveRectangle {
+            let dest = ExclusiveRectangle {
                 left: rect.x,
                 top: rect.y,
                 right: rect.x + rect.width,
@@ -705,7 +996,7 @@ impl GfxHandler {
             }
         }
 
-        if let Err(e) = push_pdu(&mut out, &ServerPdu::EndFrame(EndFramePdu { frame_id })) {
+        if let Err(e) = push_pdu(&mut out, &GfxPdu::EndFrame(EndFramePdu { frame_id })) {
             log_err(e);
         }
 
@@ -792,7 +1083,7 @@ impl GfxHandler {
         }
 
         let confirmed = best_cap.unwrap_or(CapabilitySet::V8 {
-            flags: ironrdp_pdu::rdp::vc::dvc::gfx::CapabilitiesV8Flags::empty(),
+            flags: ironrdp_egfx::pdu::CapabilitiesV8Flags::empty(),
         });
 
         // One line with everything an issue reporter needs: every advertised capset
@@ -820,7 +1111,7 @@ impl GfxHandler {
         state.confirmed_cap = Some(confirmed.clone());
         state.caps_confirmed = true;
 
-        let confirm_pdu = ServerPdu::CapabilitiesConfirm(CapabilitiesConfirmPdu(confirmed));
+        let confirm_pdu = GfxPdu::CapabilitiesConfirm(CapabilitiesConfirmPdu::from_typed(&confirmed));
         let msg = make_dvc_message(&confirm_pdu)?;
         info!("GFX CapabilitiesConfirm sent via DVC handler");
         Ok(vec![msg])
@@ -842,7 +1133,7 @@ impl GfxHandler {
         state.width = width;
         state.height = height;
 
-        push_pdu(out, &ServerPdu::ResetGraphics(ResetGraphicsPdu {
+        push_pdu(out, &GfxPdu::ResetGraphics(ResetGraphicsPdu {
             width: u32::from(width),
             height: u32::from(height),
             monitors: vec![Monitor {
@@ -853,13 +1144,13 @@ impl GfxHandler {
                 flags: MonitorFlags::PRIMARY,
             }],
         }))?;
-        push_pdu(out, &ServerPdu::CreateSurface(CreateSurfacePdu {
+        push_pdu(out, &GfxPdu::CreateSurface(CreateSurfacePdu {
             surface_id: 0,
             width,
             height,
             pixel_format: GfxPixelFormat::XRgb,
         }))?;
-        push_pdu(out, &ServerPdu::MapSurfaceToOutput(MapSurfaceToOutputPdu {
+        push_pdu(out, &GfxPdu::MapSurfaceToOutput(MapSurfaceToOutputPdu {
             surface_id: 0,
             output_origin_x: 0,
             output_origin_y: 0,
@@ -871,7 +1162,7 @@ impl GfxHandler {
 }
 
 /// Encode a server PDU straight into `out` (no intermediate Vec).
-fn push_pdu(out: &mut Vec<u8>, pdu: &ServerPdu) -> PduResult<()> {
+fn push_pdu(out: &mut Vec<u8>, pdu: &GfxPdu) -> PduResult<()> {
     let start = out.len();
     out.resize(start + pdu.size(), 0);
     let mut cur = WriteCursor::new(&mut out[start..]);
@@ -894,7 +1185,7 @@ fn planar_encode(rect: &UncompressedRect, buf: &mut Vec<u8>) -> Option<usize> {
 fn push_wire_to_surface1(
     out: &mut Vec<u8>,
     codec_id: Codec1Type,
-    dest: &InclusiveRectangle,
+    dest: &ExclusiveRectangle,
     bitmap_len: usize,
     write_bitmap: impl FnOnce(&mut WriteCursor<'_>) -> EncodeResult<()>,
 ) -> PduResult<()> {
@@ -934,22 +1225,9 @@ impl DvcProcessor for GfxHandler {
         let raw_data = unwrap_zgfx(payload);
         let data = raw_data.as_deref().unwrap_or(payload);
 
-        let client_pdu: ClientPdu = match decode(data) {
+        let client_pdu: GfxPdu = match decode(data) {
             Ok(pdu) => pdu,
             Err(e) => {
-                // ironrdp-pdu 0.7 rejects the whole CapabilitiesAdvertise when any capset has a
-                // version it does not know (V10_8+ from recent mstsc / MRD / Android clients).
-                // Re-parse leniently so negotiation still succeeds on the versions we do know.
-                if let Some((caps, skipped)) = parse_caps_advertise_lenient(data) {
-                    warn!(
-                        skipped,
-                        known = caps.len(),
-                        "GFX: CapabilitiesAdvertise contained capsets ironrdp cannot decode ({e}); negotiating on the known ones"
-                    );
-                    return self.negotiate_caps(&caps, skipped);
-                }
-                // Unknown PDU type (e.g., QoE FrameAcknowledge 0x16, CacheImportOffer 0x10)
-                // Log and ignore rather than crashing the connection
                 debug!(
                     payload_len = data.len(),
                     first_bytes = ?&data[..data.len().min(8)],
@@ -960,9 +1238,16 @@ impl DvcProcessor for GfxHandler {
         };
 
         match client_pdu {
-            ClientPdu::CapabilitiesAdvertise(caps) => self.negotiate_caps(&caps.0, 0),
+            GfxPdu::CapabilitiesAdvertise(caps) => {
+                // Negotiate only supported base sets. Newer clients may also
+                // advertise unknown versions or extended encoder contexts.
+                let known: Vec<_> = caps.0.iter().filter_map(|set| set.parsed().ok().flatten())
+                    .filter(|set| !matches!(set, CapabilitySet::V12_1 { .. } | CapabilitySet::V12_2 { .. }))
+                    .collect();
+                self.negotiate_caps(&known, caps.0.len() - known.len())
+            }
 
-            ClientPdu::FrameAcknowledge(ack) => {
+            GfxPdu::FrameAcknowledge(ack) => {
                 let mut state = self.state.lock().unwrap();
                 if ack.queue_depth == QueueDepth::Suspend {
                     debug!(frame_id = ack.frame_id, "GFX: client suspended frame acknowledgements");
@@ -986,8 +1271,10 @@ impl DvcProcessor for GfxHandler {
                     let inst_max = if state.bitrate_max > 0.0 { state.bitrate_max } else { 0.0 };
                     let inst_min = if state.bitrate_min < f64::MAX { state.bitrate_min } else { 0.0 };
 
-                    info!(
+                    debug!(
                         tcp_rtt_ms = state.tcp_rtt_ms(),
+                        graphics_udp = state.udp_graphics(),
+                        graphics_rtt_ms = state.network_rtt_ms(),
                         "RTT {:.1}ms | encode {:.1}ms | instant {:.1}/{:.1}/{:.1} Mbps (avg/max/min) | std {:.1} | {}KB/f | {} pending",
                         state.rtt_ewma_ms,
                         state.last_encode_ms,
@@ -1006,6 +1293,7 @@ impl DvcProcessor for GfxHandler {
                 }
                 Ok(Vec::new())
             }
+            _ => Ok(Vec::new()),
         }
     }
 
@@ -1027,7 +1315,7 @@ impl DvcServerProcessor for GfxHandler {}
 mod tests {
     use bytes::Bytes;
     use ironrdp_core::{Decode as _, ReadCursor};
-    use ironrdp_pdu::rdp::vc::dvc::gfx::{CapabilitiesV8Flags, CapabilitiesV107Flags};
+    use ironrdp_egfx::pdu::{CapabilitiesV8Flags, CapabilitiesV107Flags};
 
     use super::*;
 
@@ -1053,11 +1341,11 @@ mod tests {
         (h, state)
     }
 
-    fn decode_all(mut data: &[u8]) -> Vec<ServerPdu> {
+    fn decode_all(mut data: &[u8]) -> Vec<GfxPdu> {
         let mut out = Vec::new();
         while !data.is_empty() {
             let mut cur = ReadCursor::new(data);
-            out.push(ServerPdu::decode(&mut cur).unwrap());
+            out.push(GfxPdu::decode(&mut cur).unwrap());
             data = &data[cur.pos()..];
         }
         out
@@ -1068,9 +1356,6 @@ mod tests {
         const V10_8_LIKE: u32 = 0xA_0800;
         const V10_7: u32 = 0xA_0701;
         let pdu = caps_advertise(&[(V10_8_LIKE, 0), (V10_7, 0)]);
-
-        // Document the ironrdp-pdu 0.7 behaviour we are working around.
-        assert!(decode::<ClientPdu>(&pdu).is_err(), "ironrdp-pdu now decodes V10_8; fallback can go");
 
         let (mut h, state) = handler();
         let reply = h.process(7, &wrap_zgfx(&pdu)).unwrap();
@@ -1088,9 +1373,9 @@ mod tests {
         // The reply really is a ZGFX-wrapped CapabilitiesConfirm carrying V10_7.
         let bytes = encode_vec(reply[0].as_ref()).unwrap();
         let raw = unwrap_zgfx(&bytes).unwrap();
-        match decode::<ServerPdu>(&raw).unwrap() {
-            ServerPdu::CapabilitiesConfirm(CapabilitiesConfirmPdu(cap)) => {
-                assert_eq!(cap, CapabilitySet::V10_7 { flags: CapabilitiesV107Flags::empty() });
+        match decode::<GfxPdu>(&raw).unwrap() {
+            GfxPdu::CapabilitiesConfirm(CapabilitiesConfirmPdu(cap)) => {
+                assert_eq!(cap.parsed().unwrap().unwrap(), CapabilitySet::V10_7 { flags: CapabilitiesV107Flags::empty() });
             }
             other => panic!("unexpected reply {other:?}"),
         }
@@ -1118,6 +1403,7 @@ mod tests {
         assert!(!s.avc420_supported());
 
         let frame = GfxFrameUpdate {
+            capture_ms: 0,
             h264_data: Bytes::from_static(&[0, 0, 0, 1, 0x65]),
             width: 1920,
             height: 1080,
@@ -1132,25 +1418,26 @@ mod tests {
 
         // Uncompressed path still works and performs surface setup.
         let update = GfxUncompressedUpdate {
+            capture_ms: 0,
             rects: vec![UncompressedRect { x: 1, y: 2, width: 2, height: 1, pixel_data: Bytes::from_static(&[9; 8]) }],
             width: 1920,
             height: 1080,
         };
         let data = GfxHandler::create_uncompressed_pdu(&mut s, &update);
         let pdus = decode_all(&unwrap_zgfx(&data).unwrap());
-        assert!(matches!(pdus[0], ServerPdu::ResetGraphics(_)));
-        assert!(matches!(pdus[1], ServerPdu::CreateSurface(_)));
-        assert!(matches!(pdus[2], ServerPdu::MapSurfaceToOutput(_)));
-        assert!(matches!(pdus[3], ServerPdu::StartFrame(_)));
+        assert!(matches!(pdus[0], GfxPdu::ResetGraphics(_)));
+        assert!(matches!(pdus[1], GfxPdu::CreateSurface(_)));
+        assert!(matches!(pdus[2], GfxPdu::MapSurfaceToOutput(_)));
+        assert!(matches!(pdus[3], GfxPdu::StartFrame(_)));
         match &pdus[4] {
-            ServerPdu::WireToSurface1(w) => {
+            GfxPdu::WireToSurface1(w) => {
                 assert_eq!(w.codec_id, Codec1Type::Uncompressed);
-                assert_eq!(w.destination_rectangle, InclusiveRectangle { left: 1, top: 2, right: 3, bottom: 3 });
+                assert_eq!(w.destination_rectangle, ExclusiveRectangle { left: 1, top: 2, right: 3, bottom: 3 });
                 assert_eq!(w.bitmap_data, vec![9; 8]);
             }
             other => panic!("expected WireToSurface1, got {other:?}"),
         }
-        assert!(matches!(pdus[5], ServerPdu::EndFrame(_)));
+        assert!(matches!(pdus[5], GfxPdu::EndFrame(_)));
     }
 
     /// Deterministic pseudo-random BGRA (xorshift32) so the planar tests need no rand dep.
@@ -1199,13 +1486,13 @@ mod tests {
         let mut s = state.lock().unwrap();
 
         let bgra = noise_bgra(64 * 48, 0x1234_5678);
-        let update = GfxUncompressedUpdate { rects: vec![rect_64x48(bgra.clone())], width: 1920, height: 1080 };
+        let update = GfxUncompressedUpdate { capture_ms: 0, rects: vec![rect_64x48(bgra.clone())], width: 1920, height: 1080 };
         let data = GfxHandler::create_uncompressed_pdu(&mut s, &update);
         let pdus = decode_all(&unwrap_zgfx(&data).unwrap());
         match &pdus[4] {
-            ServerPdu::WireToSurface1(w) => {
+            GfxPdu::WireToSurface1(w) => {
                 assert_eq!(w.codec_id, Codec1Type::Planar);
-                assert_eq!(w.destination_rectangle, InclusiveRectangle { left: 3, top: 5, right: 67, bottom: 53 });
+                assert_eq!(w.destination_rectangle, ExclusiveRectangle { left: 3, top: 5, right: 67, bottom: 53 });
                 assert!(w.bitmap_data.len() < bgra.len());
                 assert_eq!(s.last_frame_bytes as usize, w.bitmap_data.len(), "stats must see on-wire bytes");
                 assert_planar_matches(&w.bitmap_data, &bgra, 64, 48);
@@ -1234,6 +1521,7 @@ mod tests {
 
         let h264 = vec![0xAB; 70_000]; // > one ZGFX segment → exercises multipart
         let frame = GfxFrameUpdate {
+            capture_ms: 0,
             h264_data: Bytes::from(h264.clone()),
             width: 1272,
             height: 2160,
@@ -1250,11 +1538,11 @@ mod tests {
         let pdus = decode_all(&unwrap_zgfx(&data).unwrap());
         assert_eq!(pdus.len(), 6);
         match &pdus[4] {
-            ServerPdu::WireToSurface1(w) => {
+            GfxPdu::WireToSurface1(w) => {
                 assert_eq!(w.codec_id, Codec1Type::Avc420);
-                assert_eq!(w.destination_rectangle, InclusiveRectangle { left: 0, top: 0, right: 1272, bottom: 2160 });
+                assert_eq!(w.destination_rectangle, ExclusiveRectangle { left: 0, top: 0, right: 1272, bottom: 2160 });
                 let stream = decode::<Avc420BitmapStream<'_>>(&w.bitmap_data).unwrap();
-                assert_eq!(stream.rectangles, vec![InclusiveRectangle { left: 0, top: 0, right: 1272, bottom: 2160 }]);
+                assert_eq!(stream.rectangles, vec![ExclusiveRectangle { left: 0, top: 0, right: 1272, bottom: 2160 }]);
                 assert_eq!(stream.data, &h264[..]);
             }
             other => panic!("expected WireToSurface1, got {other:?}"),
@@ -1286,7 +1574,7 @@ mod tests {
             let previous_total = s.total_bytes_sent;
             let data = GfxHandler::create_frame_pdu(&mut s, &dual).unwrap();
             let pdus = decode_all(&unwrap_zgfx(&data).unwrap());
-            let ServerPdu::WireToSurface1(wire) = &pdus[1] else {
+            let GfxPdu::WireToSurface1(wire) = &pdus[1] else {
                 panic!("expected WireToSurface1");
             };
             let payload_bytes = if enabled {
@@ -1364,6 +1652,45 @@ mod tests {
         assert_eq!(s.output_bitrate_kbps, 20);
         assert_eq!(s.total_bytes_sent, 500);
         assert_eq!(s.sample_output_fps(start + std::time::Duration::from_secs(5)), 0);
+
+        let tcp = s.next_frame_id();
+        let udp = s.next_frame_id();
+        let path = Arc::new(crate::multitransport::Feedback::default());
+        path.0.lock().unwrap().delivered = 750;
+        s.begin_udp(path.clone());
+        s.last_frame_bytes = 9000;
+        s.next_frame_id();
+        s.ack_frame(tcp);
+        s.ack_frame(udp);
+        path.0.lock().unwrap().delivered += 600;
+        let sample = s.take_transport_sample();
+        assert_eq!(sample.delivered_bytes, 500);
+        assert_eq!(sample.udp_bytes, Some(600), "exclude negotiation bytes from UDP delivery");
+        assert_eq!(s.sample_output_fps(start + std::time::Duration::from_secs(6)), 1);
+    }
+
+    #[test]
+    fn delayed_udp_acks_bound_large_frames_but_leave_room_for_small_updates() {
+        let mut s = GfxState::new(3840, 2160, false);
+        s.set_video_rate(32_000_000, 60);
+        let path = Arc::new(crate::multitransport::Feedback::default());
+        path.0.lock().unwrap().baseline = Duration::from_millis(25);
+        path.0.lock().unwrap().delivery_bps = 4_000_000;
+        s.begin_udp(path);
+        s.rtt_ewma_ms = 160.0;
+        s.last_frame_bytes = 1000;
+        s.next_frame_id();
+        s.next_frame_id();
+        assert!(!s.frame_backlogged(5));
+        s.last_frame_bytes = 60_000;
+        let large = s.next_frame_id();
+        assert!(s.frame_backlogged(5));
+        s.rtt_ewma_ms = 25.0;
+        assert!(!s.frame_backlogged(5), "a healthy path can probe higher rates");
+        s.next_frame_id();
+        assert!(s.frame_backlogged(5), "bound the burst before a delayed ACK arrives");
+        for id in 1..=large { s.ack_frame(id); }
+        assert!(!s.frame_backlogged(5));
     }
 
     #[test]

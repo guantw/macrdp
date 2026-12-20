@@ -75,41 +75,57 @@ version = "0.1"
 version = "1"
 
 [dependencies.ironrdp-acceptor]
-version = "0.8"
+version = "0.14"
 
 [dependencies.ironrdp-ainput]
-version = "0.5"
+version = "0.11"
 
 [dependencies.ironrdp-async]
-version = "0.8"
+version = "0.14"
 
 [dependencies.ironrdp-cliprdr]
-version = "0.5"
+version = "0.10"
 
 [dependencies.ironrdp-core]
-version = "0.1"
+version = "0.3"
 
 [dependencies.ironrdp-displaycontrol]
-version = "0.5"
+version = "0.12"
 
 [dependencies.ironrdp-dvc]
-version = "0.5"
+version = "0.11"
 
-[dependencies.ironrdp-graphics]
-version = "0.7"
-
-[dependencies.ironrdp-pdu]
-version = "0.7"
-
-[dependencies.ironrdp-rdpsnd]
-version = "0.7"
-
-[dependencies.ironrdp-svc]
+[dependencies.ironrdp-egfx]
 version = "0.6"
 
+[dependencies.ironrdp-graphics]
+version = "0.12"
+
+[dependencies.ironrdp-pdu]
+version = "0.12"
+
+[dependencies.ironrdp-server-session]
+version = "0.2"
+
+[dependencies.ironrdp-rdpeudp]
+version = "0.1.2"
+
+[dependencies.ironrdp-rdpeudp-tokio]
+version = "0.4"
+features = ["rustls-aws-lc-rs"]
+
+[dependencies.rand]
+version = "0.9"
+
+[dependencies.ironrdp-rdpsnd]
+version = "0.12"
+
+[dependencies.ironrdp-svc]
+version = "0.11"
+
 [dependencies.ironrdp-tokio]
-version = "0.8"
-features = ["reqwest"]
+version = "0.14"
+features = ["reqwest-rustls-aws-lc-rs"]
 
 [dependencies.qoicoubeh]
 version = "0.5"
@@ -134,6 +150,7 @@ features = [
     "macros",
     "sync",
     "rt",
+    "time",
 ]
 
 [dependencies.tokio-rustls]
@@ -163,7 +180,7 @@ version = "1"
 features = ["sync", "time"]
 
 [dev-dependencies.ironrdp-connector]
-version = "0.8"
+version = "0.14"
 
 [dev-dependencies.rcgen]
 version = "0.13"
