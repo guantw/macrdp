@@ -1,0 +1,68 @@
+[package]
+edition = "2024"
+rust-version = "1.94"
+name = "ironrdp-rdpeudp"
+version = "0.1.2"
+authors = [
+    "Devolutions Inc. <infos@devolutions.net>",
+    "Teleport <goteleport.com>",
+]
+build = false
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+description = "RDP-UDP transport ([MS-RDPEUDP] and [MS-RDPEUDP2]) implementation for IronRDP"
+homepage = "https://github.com/Devolutions/IronRDP"
+readme = "README.md"
+keywords = [
+    "rdp",
+    "remote-desktop",
+    "network",
+    "client",
+    "protocol",
+]
+categories = ["network-programming"]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Devolutions/IronRDP"
+resolver = "2"
+
+[features]
+arbitrary = [
+    "dep:arbitrary",
+    "std",
+    "bitflags/arbitrary",
+]
+default = []
+std = [
+    "ironrdp-core/std",
+    "ironrdp-error/std",
+    "tracing/std",
+]
+
+[lib]
+name = "ironrdp_rdpeudp"
+path = "src/lib.rs"
+doctest = false
+
+[dependencies.arbitrary]
+version = "1"
+features = ["derive"]
+optional = true
+
+[dependencies.bitflags]
+version = "2.11"
+
+[dependencies.ironrdp-core]
+version = "0.3.1"
+features = ["alloc"]
+
+[dependencies.ironrdp-error]
+version = "0.2.1"
+features = ["alloc"]
+
+[dependencies.tracing]
+version = "0.1"
+features = ["log"]
+default-features = false
