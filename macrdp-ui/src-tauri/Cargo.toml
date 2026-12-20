@@ -6,7 +6,7 @@ ironrdp-server = { path = "../../crates/ironrdp-server-gfx" }
 
 [package]
 name = "macrdp-ui"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 description = "macrdp GUI — Tauri v2 desktop application"
 
