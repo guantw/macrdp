@@ -6,6 +6,7 @@ import { useMetricHistory } from "../hooks/useFpsHistory";
 import { api } from "../lib/ipc";
 import StatusBar from "../components/StatusBar";
 import MetricCard from "../components/MetricCard";
+import { NetworkStatus } from "../components/NetworkStatus";
 import { ChartPanel } from "../components/ChartPanel";
 import { AreaChart } from "../components/AreaChart";
 import ConnItem from "../components/ConnItem";
@@ -14,13 +15,14 @@ import type { UiConfig } from "../lib/types";
 
 function Dashboard() {
   const { status, startServer, stopServer, restartServer } = useServerStatus();
-  const { metrics, stale } = useMetrics();
+  const { metrics, stale, frameAckMs } = useMetrics();
   const connections = useConnections();
   const [config, setConfig] = useState<UiConfig | null>(null);
 
-  const metricsAvailable = status.state === "running" && metrics && !stale;
+  const connected = status.state === "running" && connections.length > 0;
+  const metricsAvailable = connected && metrics && !stale;
   const bitrateHistory = useMetricHistory(
-    metricsAvailable ? metrics.bitrate_kbps / 1000 : undefined
+    metricsAvailable ? metrics.bitrate_kbps / 1000 : undefined, metrics?.timestamp
   );
   const avgEncodeMs = metricsAvailable ? metrics.avg_encode_ms : undefined;
   const encodeHistory = useMetricHistory(avgEncodeMs, metrics?.timestamp);
@@ -49,11 +51,11 @@ function Dashboard() {
   const chartsEmpty = !metricsAvailable || bitrateHistory.length === 0;
 
   const avgBitrate = !chartsEmpty && bitrateHistory.length > 0
-    ? (bitrateHistory.reduce((a, b) => a + b, 0) / bitrateHistory.length).toFixed(1)
+    ? (bitrateHistory.reduce((a, b) => a + b, 0) / bitrateHistory.length).toFixed(2)
     : null;
 
   return (
-    <div className="flex flex-col gap-3 p-4 overflow-y-auto">
+    <div className="flex flex-col gap-3 p-1.5">
       <StatusBar
         state={status.state}
         port={port}
@@ -64,50 +66,55 @@ function Dashboard() {
         onStop={handleStop}
       />
 
+      {connected && <NetworkStatus metrics={metrics} stale={stale} />}
+
       <div className="flex gap-3">
         <ChartPanel
-          title="网络速度 (Mbps)"
-          value={avgBitrate != null ? `${avgBitrate} Mbps` : undefined}
+          title="视频码率"
+          value={avgBitrate != null ? `平均 ${avgBitrate} Mbps` : undefined}
           valueColor="var(--color-green)"
           empty={chartsEmpty}
           emptyText="等待数据..."
         >
-          <AreaChart data={bitrateHistory} color="var(--color-green)" />
+          <AreaChart data={bitrateHistory} color="var(--color-green)" height={72} />
+          <TimeAxis samples={bitrateHistory.length} />
         </ChartPanel>
 
         <ChartPanel
-          title="编码延迟 (ms)"
+          title="编码耗时"
           value={avgEncodeMs != null ? `${avgEncodeMs.toFixed(1)} ms` : undefined}
           valueColor="var(--color-orange)"
           empty={!metricsAvailable || !encodeHistory.some(ms => ms !== null)}
           emptyText="等待数据..."
         >
-          <AreaChart data={encodeHistory} color="var(--color-orange)" />
+          <AreaChart data={encodeHistory} color="var(--color-orange)" height={72} />
+          <TimeAxis samples={encodeHistory.length} />
         </ChartPanel>
       </div>
 
       <div className="flex gap-2">
         <MetricCard
           value={metricsAvailable ? metrics.fps : null}
-          label="FPS"
+          label="实际帧率"
+          formatter={(v) => `${v} FPS`}
           color="blue"
         />
         <MetricCard
-          value={metricsAvailable ? metrics.bitrate_kbps : null}
-          label="Mbps"
-          color="green"
-          formatter={(v) => (v / 1000).toFixed(1)}
+          value={metricsAvailable ? metrics.net_ms : null}
+          label="网络往返"
+          color="neutral"
+          formatter={(v) => `${v.toFixed(1)} ms`}
         />
         <MetricCard
-          value={avgEncodeMs ?? null}
-          label="ms 编码"
-          color="orange"
-          formatter={(v) => v.toFixed(1)}
+          value={connected ? frameAckMs : null}
+          label="画面确认"
+          color="neutral"
+          formatter={(v) => `${v.toFixed(1)} ms`}
         />
         <MetricCard
-          value={metricsAvailable ? connections.length : null}
-          label="连接"
-          color="purple"
+          value={status.running ? connections.length : null}
+          label="连接数"
+          color="neutral"
         />
       </div>
 
@@ -133,6 +140,14 @@ function Dashboard() {
           <EmptyState message="暂无活跃连接" />
         )}
       </div>
+    </div>
+  );
+}
+
+function TimeAxis({ samples }: { samples: number }) {
+  return (
+    <div className="flex justify-between text-[11px] text-text-muted mt-1">
+      <span>{samples > 1 && `${samples} 秒前`}</span><span>现在</span>
     </div>
   );
 }

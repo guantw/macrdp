@@ -58,8 +58,7 @@ impl ServerEventHandler for TauriEventBridge {
                 false
             }
         };
-        let status = if connected { "connected" } else { "running" };
-        crate::tray::update_tray_status(&self.app, status, &metrics);
+        crate::tray::update_tray_status(&self.app, connected.then_some(&metrics));
         let _ = self.app.emit("metrics", &metrics);
     }
 
@@ -80,10 +79,17 @@ impl ServerEventHandler for TauriEventBridge {
             }
             active.clone()
         };
+        // The next metrics tick may be a second away. A reconnect must not
+        // display the previous client's assessment during that interval.
+        if connections.is_empty() || matches!(event, ConnectionEvent::Connected(_)) {
+            let metrics = Metrics::default();
+            *state.metrics.lock().unwrap() = metrics.clone();
+            let _ = self.app.emit("metrics", &metrics);
+        }
         let _ = self.app.emit("connections", &connections);
         if let ConnectionEvent::Disconnected(info) = &event {
             if connections.is_empty() {
-                crate::tray::update_tray_status(&self.app, "running", &Metrics::default());
+                crate::tray::update_tray_status(&self.app, None);
             }
             if let Some(db) = self.app.try_state::<Arc<Database>>() {
                 if let Err(error) = db.record_disconnection_full(

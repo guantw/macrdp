@@ -3,6 +3,12 @@ use tauri::{AppHandle, LogicalPosition, LogicalSize, Manager, PhysicalRect, Rect
 
 use macrdp_core::Metrics;
 
+const TRAY_TOOLTIP: &str = "macrdp";
+
+extern "C" {
+    fn macrdp_update_tray(item: *const std::ffi::c_void, fps: u32, bars: u8) -> bool;
+}
+
 /// Set up the system tray icon event handling.
 ///
 /// The tray icon itself is created from `tauri.conf.json` (id: "main-tray").
@@ -13,7 +19,7 @@ pub fn setup_tray(handle: &AppHandle) -> Result<(), Box<dyn std::error::Error>> 
         .tray_by_id("main-tray")
         .ok_or("tray icon 'main-tray' not found")?;
 
-    tray.set_tooltip(Some("macrdp"))?;
+    tray.set_tooltip(Some(TRAY_TOOLTIP))?;
 
     let app_handle = handle.clone();
     tray.on_tray_icon_event(move |_tray, event| {
@@ -107,27 +113,35 @@ fn popover_position(
     )
 }
 
-/// Update the tray icon title to reflect the current server metrics.
-///
-/// Show the measured output FPS and frame acknowledgement RTT while connected.
-pub fn update_tray_status(
-    handle: &AppHandle,
-    state: &str,
-    metrics: &Metrics,
-) {
+/// Show the popover's network grade followed by the measured output FPS.
+pub fn update_tray_status(handle: &AppHandle, metrics: Option<&Metrics>) {
     let Some(tray) = handle.tray_by_id("main-tray") else {
         return;
     };
-
-    match state {
-        "connected" => {
-            let title = format!("{} FPS | {:.0} ms", metrics.fps, metrics.rtt_ms);
-            let _ = tray.set_title(Some(&title));
+    let Some(metrics) = metrics else {
+        // tray-icon leaves the native title untouched for None on macOS.
+        let _ = tray.set_title(Some(""));
+        return;
+    };
+    let bars = match metrics.bandwidth.as_ref().map(|bw| bw.quality) {
+        Some("good") => 4,
+        Some("limited" | "variable") => 2,
+        Some("poor") => 1,
+        _ => 0,
+    };
+    let fps = metrics.fps;
+    let _ = tray.with_inner_tray_icon(move |inner| {
+        let Some(item) = inner.ns_status_item() else {
+            return;
+        };
+        // SAFETY: Tauri runs this closure on the main thread and the retained
+        // item stays alive for the duration of the AppKit call.
+        let resized = unsafe { macrdp_update_tray(std::ptr::from_ref(&*item).cast(), fps, bars) };
+        if resized {
+            // Refresh tray-icon's click target without replacing the attributed title.
+            let _ = inner.set_tooltip(Some(TRAY_TOOLTIP));
         }
-        _ => {
-            let _ = tray.set_title(None::<&str>);
-        }
-    }
+    });
 }
 
 #[cfg(test)]

@@ -15,7 +15,21 @@ export interface Metrics {
   // New fields
   encode_ms: number;
   avg_encode_ms: number | null;
-  net_ms: number | null; // Smoothed TCP RTT for the active RDP connection.
+  udp_graphics: boolean;
+  net_ms: number | null; // Smoothed RTT of the active graphics transport.
+  bandwidth: {
+    state: "assessing" | "healthy" | "tight" | "unstable" | "stalled" | "recovering";
+    quality: "connected" | "good" | "variable" | "limited" | "poor";
+    idle: boolean;
+    reference: { bps: number; lower_bound: boolean; timestamp: number } | null;
+    width: number;
+    height: number;
+    target_fps: number;
+    ceiling_bps: number;
+    demand_bps: number;
+    available_bps: number | null;
+    lower_bound: boolean;
+  } | null;
   last_frame_bytes: number;
   network_quality: number;
   pending_acks: number;

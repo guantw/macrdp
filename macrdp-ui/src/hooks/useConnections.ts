@@ -34,11 +34,13 @@ export function useConnections() {
 
     // Polling fallback (secondary)
     const poll = setInterval(fetch, POLL_INTERVAL);
+    window.addEventListener("focus", fetch);
 
     return () => {
       mountedRef.current = false;
       unlisten.then((fn) => fn());
       clearInterval(poll);
+      window.removeEventListener("focus", fetch);
     };
   }, [fetch]);
 

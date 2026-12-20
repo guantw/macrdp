@@ -21,6 +21,7 @@ import { Separator } from "@/components/ui/separator";
 import { RestartServerButton } from "../components/RestartServerButton";
 import { DisplaySelector } from "../components/DisplaySelector";
 import { PrivacyScreenControl } from "../components/PrivacyScreenControl";
+import { NetworkStatus } from "../components/NetworkStatus";
 
 const statusDotColor: Record<string, string> = {
   running: "bg-green",
@@ -40,7 +41,7 @@ const transitionLabels: Record<string, string> = {
 function Popover() {
   const { status, startServer, stopServer, restartServer } = useServerStatus();
   const [temporaryPassword, setTemporaryPassword] = useState(false);
-  const { metrics, stale } = useMetrics();
+  const { metrics, stale, frameAckMs } = useMetrics();
   const connections = useConnections();
   const [quitting, setQuitting] = useState(false);
   const [quitError, setQuitError] = useState<string | null>(null);
@@ -75,10 +76,10 @@ function Popover() {
   const transition = transitionLabels[status.state];
   const metricItems = [
     { label: "FPS", value: metricsAvailable ? metrics.fps.toFixed(0) : "--" },
-    { label: "Mbps", value: metricsAvailable ? (metrics.bitrate_kbps / 1000).toFixed(1) : "--" },
-    { label: "RTT (ms)", value: metricsAvailable ? metrics.latency_ms.toFixed(1) : "--" },
+    { label: "码率 (Mbps)", value: metricsAvailable ? (metrics.bitrate_kbps / 1000).toFixed(2) : "--" },
+    { label: "画面确认 (ms)", value: frameAckMs?.toFixed(1) ?? "--" },
     { label: "编码 (ms)", value: metricsAvailable ? metrics.avg_encode_ms?.toFixed(1) ?? "--" : "--" },
-    { label: "网络 (ms)", value: metricsAvailable ? metrics.net_ms?.toFixed(1) ?? "--" : "--" },
+    { label: metricsAvailable ? (metrics.udp_graphics ? "UDP 往返 (ms)" : "TCP 往返 (ms)") : "网络往返 (ms)", value: metricsAvailable ? metrics.net_ms?.toFixed(1) ?? "--" : "--" },
     { label: "流量", value: metricsAvailable ? formatBytes(metrics.bytes_sent) : "--" },
   ];
 
@@ -184,6 +185,10 @@ function Popover() {
             </AlertDialog.Root>
           </div>
         </div>
+
+        {status.running && connections.length > 0 && (
+          <NetworkStatus metrics={metrics} stale={stale} compact />
+        )}
 
         {/* Two rows leave room for formatted values and units at 300px wide. */}
         <dl className="grid grid-cols-3 gap-1.5">

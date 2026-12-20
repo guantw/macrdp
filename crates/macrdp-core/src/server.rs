@@ -94,6 +94,72 @@ pub struct ServerHandle {
     privacy_screen: Arc<crate::privacy::PrivacyScreen>,
 }
 
+impl Metrics {
+    fn from_gfx(gfx: &GfxState) -> Self {
+        use ironrdp_server::gfx::{BandwidthReport, DeliveryQuality, DeliveryState::*};
+        let wall_time = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        Metrics {
+            fps: gfx.output_fps,
+            bitrate_kbps: gfx.output_bitrate_kbps,
+            rtt_ms: gfx.rtt_ewma_ms,
+            bytes_sent: gfx.total_bytes_sent,
+            timestamp: wall_time.as_secs(),
+            encode_ms: gfx.last_encode_ms,
+            avg_encode_ms: gfx.avg_encode_ms,
+            net_ms: gfx.network_rtt_ms(),
+            udp_graphics: gfx.udp_graphics(),
+            bandwidth: gfx.bandwidth.map(|report| {
+                let stale = report.sampled_at.elapsed() >= BandwidthReport::FRESH;
+                let available_bps = report.available_bps.filter(|_| !stale);
+                let delivery = &gfx.delivery;
+                let reference = delivery.reference
+                    .filter(|&(bps, _, _)| delivery.idle || available_bps.is_none()
+                        || (delivery.quality == DeliveryQuality::Poor && gfx.output_fps == 0)
+                        || (report.lower_bound && available_bps < Some(bps)))
+                    .map(|(bps, lower_bound, at)| BandwidthReference {
+                        bps, lower_bound, timestamp: wall_time.saturating_sub(at.elapsed()).as_secs(),
+                    });
+                let state = match report.state {
+                    Healthy | Tight if stale => Assessing,
+                    Stalled | Unstable | Recovering if report.evaluated_at.elapsed().as_secs() >= 2 => Assessing,
+                    state => state,
+                };
+                BandwidthMetrics {
+                    width: gfx.width,
+                    height: gfx.height,
+                    target_fps: report.target_fps,
+                    ceiling_bps: report.ceiling_bps,
+                    demand_bps: report.demand_bps,
+                    available_bps,
+                    lower_bound: report.lower_bound && !stale,
+                    quality: match delivery.quality {
+                        DeliveryQuality::Connected => "connected",
+                        DeliveryQuality::Good => "good",
+                        DeliveryQuality::Variable => "variable",
+                        DeliveryQuality::Limited => "limited",
+                        DeliveryQuality::Poor => "poor",
+                    },
+                    idle: delivery.idle,
+                    reference,
+                    state: match state {
+                        Assessing => "assessing",
+                        Healthy => "healthy",
+                        Tight => "tight",
+                        Unstable => "unstable",
+                        Stalled => "stalled",
+                        Recovering => "recovering",
+                    },
+                }
+            }),
+            last_frame_bytes: gfx.last_frame_bytes,
+            network_quality: gfx.network_quality,
+            pending_acks: gfx.pending_acks,
+        }
+    }
+}
+
 impl ServerHandle {
     /// The TCP port the server is listening on.
     pub fn port(&self) -> u16 {
@@ -117,22 +183,7 @@ impl ServerHandle {
     /// Current performance metrics.
     pub fn metrics(&self) -> Metrics {
         let gfx = self.gfx_state.lock().unwrap();
-        Metrics {
-            fps: gfx.output_fps,
-            bitrate_kbps: gfx.output_bitrate_kbps,
-            rtt_ms: gfx.rtt_ewma_ms,
-            bytes_sent: gfx.total_bytes_sent,
-            timestamp: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs(),
-            encode_ms: gfx.last_encode_ms,
-            avg_encode_ms: gfx.avg_encode_ms,
-            net_ms: gfx.tcp_rtt_ms(),
-            last_frame_bytes: gfx.last_frame_bytes,
-            network_quality: gfx.network_quality,
-            pending_acks: gfx.pending_acks,
-        }
+        Metrics::from_gfx(&gfx)
     }
 
     /// Push a hot config update to the running server.
@@ -487,38 +538,19 @@ async fn start_server_inner(
                 handler_for_metrics.on_metrics(Metrics::default());
                 break;
             }
-            let (fps, rtt_ms, net_ms, bytes_sent, bitrate_kbps, encode_ms, avg_encode_ms, last_frame_bytes, network_quality, pending_acks) = {
+            let metrics = {
                 let mut gfx = metrics_gfx.lock().unwrap();
-                (
-                    gfx.sample_output_fps(Instant::now()),
-                    gfx.rtt_ewma_ms,
-                    gfx.tcp_rtt_ms(),
-                    gfx.total_bytes_sent,
-                    gfx.output_bitrate_kbps,
-                    gfx.last_encode_ms,
-                    gfx.sample_encode_ms(),
-                    gfx.last_frame_bytes,
-                    gfx.network_quality,
-                    gfx.pending_acks,
-                )
+                gfx.sample_output_fps(Instant::now());
+                gfx.sample_encode_ms();
+                Metrics::from_gfx(&gfx)
             };
-            let timestamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            handler_for_metrics.on_metrics(Metrics {
-                fps,
-                bitrate_kbps,
-                rtt_ms,
-                bytes_sent,
-                timestamp,
-                encode_ms,
-                avg_encode_ms,
-                net_ms,
-                last_frame_bytes,
-                network_quality,
-                pending_acks,
-            });
+            if let Some(bw) = &metrics.bandwidth {
+                tracing::debug!(target: "macrdp_perf", state = bw.state, available_bps = bw.available_bps,
+                    lower_bound = bw.lower_bound, demand_bps = bw.demand_bps, ceiling_bps = bw.ceiling_bps,
+                    udp = metrics.udp_graphics, quality = bw.quality, idle = bw.idle,
+                    reference_bps = bw.reference.as_ref().map(|r| r.bps), "Video bandwidth");
+            }
+            handler_for_metrics.on_metrics(metrics);
         }
     });
 
@@ -772,6 +804,72 @@ fn run_server_thread(args: ServerThreadArgs) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recent_stalls_survive_an_older_bandwidth_sample() {
+        use crate::bitrate_controller::{BitrateController, NetworkQuality};
+        use ironrdp_server::gfx::DeliveryState;
+        use std::time::Duration;
+
+        let mut gfx = GfxState::new(3840, 2160, false);
+        let mut report = BitrateController::new(32_000_000, 60, NetworkQuality::from_ip(false)).bandwidth_report();
+        report.available_bps = Some(5_000_000);
+        report.lower_bound = true;
+        report.sampled_at -= Duration::from_secs(3);
+        report.state = DeliveryState::Unstable;
+        gfx.bandwidth = Some(report);
+        assert_eq!(Metrics::from_gfx(&gfx).bandwidth.unwrap().state, "unstable");
+        report.evaluated_at = report.sampled_at;
+        gfx.bandwidth = Some(report);
+        assert_eq!(Metrics::from_gfx(&gfx).bandwidth.unwrap().state, "assessing");
+    }
+
+    #[test]
+    fn network_status_distinguishes_idle_from_blocked_and_reconnected() {
+        use crate::bitrate_controller::{BitrateController, NetworkQuality};
+        use std::time::Duration;
+
+        let mut gfx = GfxState::new(3840, 2160, false);
+        let mut report = BitrateController::new(32_000_000, 60, NetworkQuality::from_ip(false)).bandwidth_report();
+        report.available_bps = Some(9_000_000);
+        report.sampled_at -= Duration::from_secs(5);
+        gfx.bandwidth = Some(report);
+        gfx.delivery.record_window(false, false);
+        gfx.sample_output_fps(Instant::now());
+
+        report.available_bps = Some(2_000_000);
+        report.lower_bound = true;
+        report.sampled_at = Instant::now();
+        gfx.bandwidth = Some(report);
+        gfx.delivery.record_window(false, false);
+        gfx.sample_output_fps(Instant::now());
+        let active = Metrics::from_gfx(&gfx);
+        let reference = active.bandwidth.unwrap().reference.unwrap();
+        assert_eq!(reference.bps, 9_000_000);
+        assert!(!reference.lower_bound && reference.timestamp <= active.timestamp - 5);
+
+        gfx.sample_output_fps(Instant::now());
+        let idle = Metrics::from_gfx(&gfx).bandwidth.unwrap();
+        assert!(idle.idle && idle.quality == "good");
+        assert_eq!(idle.reference.unwrap().bps, 9_000_000);
+
+        // A frozen stream can have the same zero output as a quiet desktop.
+        gfx.pending_acks = 12;
+        gfx.delivery.record_window(true, false);
+        gfx.sample_output_fps(Instant::now());
+        let blocked = Metrics::from_gfx(&gfx).bandwidth.unwrap();
+        assert!(!blocked.idle && blocked.quality == "poor");
+        gfx.sample_output_fps(Instant::now());
+        assert_eq!(Metrics::from_gfx(&gfx).bandwidth.unwrap().quality, "poor");
+
+        gfx.last_frame_bytes = 1024;
+        gfx.record_frame_sent();
+        gfx.reset_session();
+        gfx.bandwidth = Some(report);
+        gfx.sample_output_fps(Instant::now());
+        let reconnect = Metrics::from_gfx(&gfx).bandwidth.unwrap();
+        assert!(reconnect.reference.is_none() && reconnect.quality == "connected");
+    }
 
     #[test]
     fn resolution_modes_distinguish_logical_points_from_backing_pixels() {

@@ -1,7 +1,9 @@
 fn main() {
     println!("cargo:rerun-if-changed=src/permission_panel.m");
+    println!("cargo:rerun-if-changed=src/tray_status.m");
     cc::Build::new()
         .file("src/permission_panel.m")
+        .file("src/tray_status.m")
         .flag("-fobjc-arc")
         .compile("macrdp_appkit");
     println!("cargo:rustc-link-lib=framework=AppKit");

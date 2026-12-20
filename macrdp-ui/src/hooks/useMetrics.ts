@@ -11,6 +11,7 @@ export function useMetrics() {
   const [stale, setStale] = useState(false);
   const timerRef = useRef<ReturnType<typeof setTimeout>>(undefined);
   const mountedRef = useRef(true);
+  const latest = useRef(0);
 
   const resetStaleTimer = useCallback(() => {
     if (timerRef.current) clearTimeout(timerRef.current);
@@ -20,10 +21,14 @@ export function useMetrics() {
   }, []);
 
   const fetch = useCallback(() => {
+    const before = latest.current;
     api
       .getMetrics()
       .then((m) => {
-        if (mountedRef.current && m) {
+        // Polling returns the last event. A duplicate must not keep a stale
+        // network verdict alive, or overwrite a newer one delivered in flight.
+        if (mountedRef.current && m && latest.current === before && m.timestamp > before) {
+          latest.current = m.timestamp;
           setMetrics(m);
           setStale(false);
           resetStaleTimer();
@@ -43,7 +48,8 @@ export function useMetrics() {
     // Event-driven updates (primary)
     const unlisten = listen<Metrics>("metrics", (event) => {
       if (mountedRef.current) {
-        setMetrics(event.payload);
+        latest.current = event.payload.timestamp;
+        setMetrics(event.payload.timestamp ? event.payload : null);
         setStale(false);
         resetStaleTimer();
       }
@@ -51,14 +57,21 @@ export function useMetrics() {
 
     // Polling fallback (secondary)
     const poll = setInterval(fetch, POLL_INTERVAL);
+    window.addEventListener("focus", fetch);
 
     return () => {
       mountedRef.current = false;
       unlisten.then((fn) => fn());
       clearInterval(poll);
+      window.removeEventListener("focus", fetch);
       if (timerRef.current) clearTimeout(timerRef.current);
     };
   }, [fetch, resetStaleTimer]);
 
-  return { metrics, stale };
+  // A frozen stream retains its last smoothed ACK time until traffic resumes.
+  const noFeedback = metrics?.bandwidth?.idle ||
+    (metrics?.bandwidth?.quality === "poor" && metrics.fps === 0);
+  const frameAckMs = metrics && !stale && !noFeedback && metrics.latency_ms > 0
+    ? metrics.latency_ms : null;
+  return { metrics, stale, frameAckMs };
 }

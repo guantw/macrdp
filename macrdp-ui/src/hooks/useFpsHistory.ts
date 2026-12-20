@@ -15,7 +15,7 @@ export function useMetricHistory<T extends number | null>(currentValue: T | unde
     }
     const buf = bufferRef.current;
     buf.push(currentValue);
-    if (buf.length > 60) buf.shift();
+    if (buf.length > 30) buf.shift();
     setTick(t => t + 1);
   }, [currentValue, sampleTimestamp]);
 

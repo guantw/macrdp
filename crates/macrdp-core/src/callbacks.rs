@@ -37,14 +37,39 @@ pub struct Metrics {
     pub encode_ms: f64,
     /// Mean duration of successful frame encodes in the last reporting interval (milliseconds).
     pub avg_encode_ms: Option<f64>,
-    /// Smoothed TCP round-trip time in milliseconds, if the connection has a sample.
+    /// Smoothed graphics transport round-trip time in milliseconds, if the connection has a sample.
     pub net_ms: Option<f64>,
+    pub udp_graphics: bool,
+    pub bandwidth: Option<BandwidthMetrics>,
     /// Byte size of the last encoded frame
     pub last_frame_bytes: u32,
     /// Smoothed network quality score in [0.0, 1.0]
     pub network_quality: f32,
     /// Number of GFX frames awaiting ACK from the client
     pub pending_acks: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BandwidthMetrics {
+    pub width: u16,
+    pub height: u16,
+    pub target_fps: u32,
+    pub ceiling_bps: u32,
+    pub demand_bps: u32,
+    pub available_bps: Option<u32>,
+    pub lower_bound: bool,
+    pub state: &'static str,
+    /// Displayed independently from the bandwidth estimator's internal state.
+    pub quality: &'static str,
+    pub idle: bool,
+    pub reference: Option<BandwidthReference>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BandwidthReference {
+    pub bps: u32,
+    pub lower_bound: bool,
+    pub timestamp: u64,
 }
 
 /// Connection event
