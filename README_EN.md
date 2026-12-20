@@ -10,8 +10,8 @@
 **Control your Mac with Windows Remote Desktop Connection.** MacRDP is a native RDP server for macOS that lets you access the current desktop from an RDP client. Closing the main window leaves the service running. Manage connections from the menu bar.
 
 <p align="center">
-  <img src="docs/images/dashboard.png" width="65%" alt="Dashboard with service status, bitrate and encoding charts, frame rate and active connections">
-  <img src="docs/images/menu-bar.png" width="33%" alt="Menu bar panel with session metrics, display selection, privacy screen and service controls">
+  <img src="docs/images/dashboard.png" width="76%" alt="Dashboard with service status, bitrate and encoding charts, frame rate and active connections">
+  <img src="docs/images/menu-bar.png" width="23%" alt="Menu bar panel with session metrics, display selection, privacy screen and service controls">
 </p>
 
 *Dashboard and menu bar panel. The screenshots use sample connection details and performance data.*
@@ -19,10 +19,11 @@
 ## Features
 
 - **Video** — VideoToolbox hardware encoding, H.264, AVC420 and AVC444 with adjustable resolution, frame rate and bitrate. Available modes depend on the client.
+- **Network** — Automatically select TCP or reliable UDP for graphics. Compare estimated video bandwidth, demand and actual bitrate on the dashboard.
 - **Displays and privacy** — Switch displays, view the entire desktop or black out local displays during a session.
 - **Input and clipboard** — Remap keys and shortcuts. Copy text, screenshots and files in both directions.
 - **Audio** — Listen to Mac audio on the client and use the client's microphone for dictation or calls on the Mac.
-- **Service controls** — Launch at login, start silently, restart the service remotely or lock the screen on disconnect. See frame rate and latency in the menu bar, and connections and traffic on the dashboard.
+- **Service controls** — Launch at login, start silently, restart the service remotely or lock the screen on disconnect. See network quality and frame rate in the menu bar, and connections and traffic on the dashboard.
 - **Authentication** — NLA/CredSSP authentication and automatic TLS certificate generation on first use.
 
 ## Download and install
@@ -45,6 +46,20 @@ The DMG supports **Apple Silicon Macs (M series) running macOS 14 Sonoma or late
 For the first connection, try both computers on the same local network. Other RDP clients use the same address and credentials.
 
 ## User guide
+
+### Graphics transport and network status
+
+Open **Settings → Network → Graphics transport** (设置 → 网络 → 画面传输). Leave **Auto** selected for most connections. Changing modes requires an RDP service restart, which disconnects the current session.
+
+| Mode | When to use it |
+| --- | --- |
+| Auto (自动选择) | Start on TCP and switch graphics to reliable UDP when the client and path measurements support it. |
+| TCP only (仅 TCP) | Use a TCP-only forwarder or troubleshoot UDP connectivity. |
+| Prefer UDP (优先 UDP) | Try UDP first for graphics on a compatible connection. TCP remains available if UDP setup fails. |
+
+Port forwarding requires TCP. To use UDP, your forwarder must also carry UDP on the same port number. Audio stays on TCP. If an active UDP path fails, the client needs to reconnect to resume graphics over TCP. Reconnect manually if your client does not retry automatically.
+
+Click the menu bar signal icon and expand the network row for details. **Video bitrate** tracks screen activity and can be very low on a quiet desktop. **Available video bandwidth** is an estimate. “上次” marks an earlier measurement from the same session.
 
 ### Windows Remote Desktop settings
 
@@ -80,7 +95,7 @@ Release the keys to finish recording or press Esc to cancel. Saved mappings appl
 
 ### Audio and microphone
 
-To **hear Mac audio**, choose **Play on this computer** in the client. To use the Windows microphone for dictation on your Mac, complete these steps as well.
+To **hear Mac audio**, choose **Play on this computer** in the client. Compatible clients can use ADPCM for 48 kHz stereo playback to reduce bandwidth. Others use PCM. To use the Windows microphone for dictation on your Mac, complete these steps as well.
 
 1. **Install the virtual microphone on the Mac once.** In Finder, right-click `macrdp.app`, choose **Show Package Contents** and open `Contents/Resources`. Select `macrdpMicrophone.driver` and press `Command + C`. Press `Command + Shift + G`, go to `/Library/Audio/Plug-Ins/HAL/` and press `Command + V`. Installation requires administrator access and affects all users of this Mac. Restart the Mac as described in [Apple’s audio driver guide](https://developer.apple.com/documentation/coreaudio/creating-an-audio-server-driver-plug-in).
 2. **Enable recording on Windows.** Check the input device, then choose **Local Resources → Remote audio → Settings → Record from this computer** or set `audiocapturemode:i:1`. Reconnect.
@@ -109,7 +124,7 @@ Privacy Screen is off by default. Local input remains active. The covers may not
 - **Connect after login.** In Settings → General (设置 → 通用), enable both launch at login and start RDP service on launch. Silent Start (静默启动) controls only whether the main window opens.
 - **Restart the service.** Click Restart on the dashboard or in the menu bar panel. The session ends and you can reconnect once the service starts. If the password is blank, restarting generates a new temporary password. Set a persistent password before restarting remotely.
 - **On disconnect.** Under Settings → Security, keep the current state, restore the previous state, turn off the displays, lock the screen or both lock and turn off the displays.
-- **Monitor performance.** The menu bar shows frames sent per second and the frame acknowledgment round-trip time in milliseconds. Open the panel for bitrate, encoding time, network round-trip time and traffic.
+- **Monitor performance.** During a session the menu bar shows network quality followed by the actual frame rate. Four green bars mean good, two yellow bars mean fair and one red bar means poor. Open the panel for frame acknowledgment time, bitrate, encoding time, network round-trip time and traffic.
 - **Check for updates.** In About (关于), click Check for Updates (检查更新). If a newer release is available, follow the link to GitHub to download it.
 
 ## Troubleshooting
@@ -118,9 +133,9 @@ Privacy Screen is off by default. Local input remains active. The covers may not
 
 Work locally on the Mac. Check Screen Recording for missing video and Accessibility for keyboard or mouse issues. macOS may still list a previous copy of the app.
 
-1. In System Settings → Privacy & Security, open the affected permission list. Select the old `macrdp` entry and click **−**.
-2. In MacRDP → Permissions, click Show Current App in Finder (在访达中显示当前应用). Use **+** in the permission list to add the current `macrdp.app`, or wait for the app to request access again.
-3. Enable the switch and recheck permissions in MacRDP. Reopen the app if prompted.
+1. Reopen the app first if prompted. If permission is still missing, click Open System Settings (打开系统设置) for the affected item in MacRDP → Permissions.
+2. If the switch is on but access still fails, select the old `macrdp` entry and click **−**. Drag the running app from the floating panel into the list or add it with **+**.
+3. Turn on the switch. MacRDP checks for access automatically.
 
 **Can’t connect or sign in after a restart?**
 
@@ -147,12 +162,17 @@ LIBRARY_PATH="$(dirname "$(xcrun --find swiftc)")/../lib/swift/macosx:$(xcrun --
 
 By default, the app and DMG are in `macrdp-ui/src-tauri/target/release/bundle/`. If you set `CARGO_TARGET_DIR`, look under `release/bundle/` there. Building does not install the app or driver. See the [release workflow](.github/workflows/release.yml) for packaging and verification, and the [privacy screen test guide](docs/privacy-screen.md#english) for native checks.
 
+**Repeated local installs.** Keep the original signing certificate and private key. The build command above honors an explicit `APPLE_SIGNING_IDENTITY`. Otherwise it selects the local `macrdp-dev` identity if exactly one is available. Public releases still use ad hoc signing, which may require granting permissions again after an update.
+
+With the same build environment, `npm --prefix macrdp-ui run tauri:install` builds and installs `/Applications/macrdp.app`. The installer rejects ad hoc signatures and checks that each app satisfies the other's signing requirement before replacing the installed copy. Dragging a replacement into Applications bypasses this check. Quit and reopen the app to run the update. Quitting disconnects active sessions.
+
 ## CLI configuration
 
 The command-line server and GUI run independently. The GUI stores settings in `~/.macrdp/config-ui.toml`. To use the CLI, create `config.toml` and make sure the port is available.
 
 ```toml
 port = 3389
+transport = "auto"  # auto, tcp or prefer_udp
 frame_rate = 60
 resolution = "3840x2160"
 encoder = "auto"
@@ -183,7 +203,7 @@ crates/
 ├── macrdp-audio/                   Audio redirection and virtual microphone driver
 ├── macrdp-clipboard/               Clipboard and file transfer
 ├── ironrdp-server-gfx/             RDP server and graphics transport
-└── ironrdp-acceptor-patched/       RDP connection negotiation
+└── ironrdp-rdpeudp/                Reliable UDP transport and path feedback
 ```
 
 ## Acknowledgments
