@@ -61,6 +61,22 @@ pub trait VideoEncoder: Send {
         anyhow::bail!("encode_pixel_buffer not supported by this encoder")
     }
 
+    /// Queue a retained NV12 input without waiting for the hardware callback.
+    /// Only supported by the zero-copy encoder. The owner drains completions in order.
+    fn submit_pixel_buffer(
+        &mut self, _ptr: *mut std::ffi::c_void, _force_keyframe: bool,
+        _done: Box<dyn FnOnce(EncodedFrame) + Send>,
+    ) -> Result<()> {
+        anyhow::bail!("asynchronous pixel buffers are unsupported")
+    }
+
+    fn complete_pending(&mut self) {}
+    fn pixel_buffer_completed(&mut self, _dropped: bool) {}
+
+    /// Allow temporary quality reductions during motion when no QP limit was requested.
+    fn enable_adaptive_qp(&mut self) {}
+
+    fn set_frame_rate(&mut self, _fps: u32) {}
     fn set_bitrate(&mut self, bitrate_bps: u32);
     fn force_keyframe(&mut self);
 

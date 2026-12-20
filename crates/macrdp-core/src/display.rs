@@ -8,6 +8,7 @@ use ironrdp_server::{
 use macrdp_audio::SharedAudioTx;
 use macrdp_capture::{CaptureConfig, CapturePixelFormat, CapturedFrame, DesktopCapturer, DisplayTarget, FrameData, SafePixelBuffer};
 use macrdp_encode::{self, EncoderConfig, Quality, VideoEncoder};
+use std::collections::VecDeque;
 use std::num::{NonZeroU16, NonZeroUsize};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -260,7 +261,7 @@ impl RdpServerDisplay for MacDisplay {
         let max_qp;
         {
             let mut gs = self.gfx_state.lock().unwrap();
-            max_qp = gs.max_qp.unwrap_or(macrdp_encode::DEFAULT_MAX_QP);
+            max_qp = gs.max_qp;
             if let Some(bps) = gs.target_bitrate {
                 self.bitrate_override = Some(bps);
             }
@@ -287,9 +288,9 @@ impl RdpServerDisplay for MacDisplay {
             pref: self.encoder_pref,
             mode_444: self.mode_444,
             bitrate: self.base_bitrate,
-            max_qp,
+            max_qp: max_qp.unwrap_or(macrdp_encode::DEFAULT_MAX_QP),
         };
-        let encoder = build_encoder(enc_params);
+        let encoder = build_encoder(enc_params, max_qp.is_none());
         if encoder.is_some() {
             tracing::info!("H.264 encoder available — will use GFX path when client supports it");
         }
@@ -331,7 +332,13 @@ impl RdpServerDisplay for MacDisplay {
             .map(|ip| NetworkQuality::from_ip(is_private_ip(ip)))
             .unwrap_or(NetworkQuality::from_ip(false));
         let initial_fps = capture_config.frame_rate;
-        let bitrate_ctrl = BitrateController::new(self.base_bitrate, initial_fps, network);
+        let mut bitrate_ctrl = BitrateController::new(self.base_bitrate, initial_fps, network);
+        bitrate_ctrl.set_video_format(enc_params.width, enc_params.height, enc_params.quality);
+        {
+            let mut gfx = self.gfx_state.lock().unwrap();
+            gfx.set_video_rate(self.base_bitrate, initial_fps);
+            gfx.bandwidth = Some(bitrate_ctrl.bandwidth_report());
+        }
 
         let cursor = (self.show_cursor && self.cursor_pdu)
             .then(|| CursorWatcher::spawn(self.coord_mapper.scale(), max_pointer));
@@ -345,6 +352,9 @@ impl RdpServerDisplay for MacDisplay {
             enc_params,
             gfx_state: Arc::clone(&self.gfx_state),
             mode_444: self.mode_444,
+            pending: VecDeque::with_capacity(2),
+            last_completed: None,
+            deferred_capture: None,
             display_frame_count: 0,
             idle_frame_count: 0,
             last_idr_time: Instant::now(),
@@ -379,10 +389,14 @@ impl RdpServerDisplay for MacDisplay {
 }
 
 /// `create_encoder` with the failure logged — a missing encoder means the bitmap/uncompressed path.
-fn build_encoder(cfg: EncoderConfig) -> Option<Box<dyn VideoEncoder>> {
-    macrdp_encode::create_encoder(cfg)
+fn build_encoder(cfg: EncoderConfig, adaptive_qp: bool) -> Option<Box<dyn VideoEncoder>> {
+    let mut encoder = macrdp_encode::create_encoder(cfg)
         .map_err(|e| tracing::error!("H.264 encoder creation failed: {e}"))
-        .ok()
+        .ok()?;
+    if adaptive_qp {
+        encoder.enable_adaptive_qp();
+    }
+    Some(encoder)
 }
 
 /// `set_frame_rate_async` bounded by `SET_FPS_TIMEOUT`: on a stopped SCStream (CG fallback)
@@ -442,7 +456,22 @@ const IDLE_IDR_INTERVAL: Duration = Duration::from_secs(10);
 /// lock-screen period).
 const SCK_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
+struct PendingFrame {
+    capture_ms: u64,
+    started: Instant,
+    output: tokio::sync::oneshot::Receiver<(macrdp_encode::EncodedFrame, Instant)>,
+    forced: bool,
+    width: u16,
+    height: u16,
+}
+
 struct MacDisplayUpdates {
+    // NV12 only. The oldest callback is always consumed first, even when the
+    // second frame finishes while the previous write is backpressured.
+    pending: VecDeque<PendingFrame>,
+    last_completed: Option<Instant>,
+    // An idle event or end-of-stream observed while draining the last NV12 frame.
+    deferred_capture: Option<Option<macrdp_capture::CaptureEvent>>,
     capturer: DesktopCapturer,
     coord_mapper: MouseCoordMapper,
     /// Client-side cursor: pointer PDU on shape change (None = cursor is in the video frame).
@@ -516,7 +545,7 @@ struct MacDisplayUpdates {
 const GFX_NEGOTIATE_TIMEOUT: Duration = Duration::from_secs(3);
 /// Skip encoding when more than this many GFX frames await client ACK. RTT-adaptive: with a
 /// fixed 3 the frame rate is capped at 3/RTT (≈ 30 fps at 100 ms), so allow about one RTT
-/// worth of frames in flight, bounded to [3, 8]. Unknown RTT → 3.
+/// worth of frames plus bounded repair time, using baseline RTT. Unknown RTT → 3.
 fn max_pending_acks(rtt_ms: f64, fps: u32) -> u32 {
     if rtt_ms <= 0.0 {
         return 3;
@@ -562,7 +591,7 @@ impl RdpServerDisplayUpdates for MacDisplayUpdates {
             self.refresh_displays().await;
             // A frame reached the client (live / idle IDR / flush) — the encoder is passing
             // frames again, so the flush backoff starts over for the next unsent frame.
-            if self.flush_fail_streak > 0 && !self.cache_unsent {
+            if self.flush_fail_streak > 0 && !self.cache_unsent && self.pending.is_empty() {
                 self.flush_fail_streak = 0;
                 self.next_flush_at = Instant::now();
             }
@@ -570,7 +599,19 @@ impl RdpServerDisplayUpdates for MacDisplayUpdates {
             // static, so this runs at least once per capture interval — ≤ 1 s while suppressed).
             self.sync_suppressed().await;
             self.switch_to_gfx_if_negotiated();
-            if !self.suppressed && self.refresh_rect.has_changed().unwrap_or(false) {
+            let target = self.gfx_state.lock().unwrap().target_bitrate;
+            if let Some(bps) = target.filter(|&bps| bps != self.enc_params.bitrate) {
+                self.enc_params.bitrate = bps;
+                self.bitrate_ctrl.set_target_bitrate(bps);
+                {
+                    let mut gfx = self.gfx_state.lock().unwrap();
+                    gfx.take_transport_sample();
+                    gfx.bandwidth = Some(self.bitrate_ctrl.bandwidth_report());
+                }
+                self.set_encoder_bitrate(bps);
+            }
+            let repaint = !self.suppressed && self.refresh_rect.has_changed().unwrap_or(false);
+            if repaint && self.pending.is_empty() {
                 self.refresh_rect.borrow_and_update();
                 if let Some(update) = self.repaint_cached_frame().await? {
                     return Ok(Some(update));
@@ -579,7 +620,9 @@ impl RdpServerDisplayUpdates for MacDisplayUpdates {
             // Calculate timeout for idle IDR keepalive.
             // If we have a cached frame and are in idle state, wait at most until
             // the next IDR keepalive is due instead of blocking forever.
-            let idle_deadline = if self.idle_frame_count > 0 && self.last_frame_cache.is_some() && !self.suppressed {
+            let idle_deadline = if self.idle_frame_count > 0 && self.last_frame_cache.is_some()
+                && !self.suppressed && self.pending.is_empty()
+            {
                 let elapsed = self.last_idr_time.elapsed();
                 if elapsed >= IDLE_IDR_INTERVAL {
                     // IDR keepalive is overdue — send it immediately
@@ -616,12 +659,28 @@ impl RdpServerDisplayUpdates for MacDisplayUpdates {
                     None => std::future::pending().await,
                 }
             };
+            let drain = self.pending.len() >= 2 || self.pending.front().is_some_and(|p|
+                p.forced || repaint || self.cache_unsent || self.deferred_capture.is_some());
+            let completion = async {
+                let Some(frame) = self.pending.front_mut() else {
+                    return std::future::pending().await;
+                };
+                let deadline = frame.started + Duration::from_millis(32);
+                tokio::time::timeout_at(deadline.into(), &mut frame.output).await
+            };
+            let capture = async {
+                if let Some(event) = self.deferred_capture.take() {
+                    Ok(event)
+                } else {
+                    tokio::time::timeout(timeout, cap.next_frame()).await
+                }
+            };
             let event = tokio::select! {
                 biased;
                 _ = self.privacy_screen.changed.notified() => continue,
                 _ = self.display_target.changed() => { self.display_target.mark_changed(); continue; },
                 _ = self.suppress_notify.notified() => continue,
-                _ = self.refresh_rect.changed(), if !self.suppressed => {
+                _ = self.refresh_rect.changed(), if !self.suppressed && !repaint => {
                     // Recheck the privacy exclusions and capture target before using cached pixels.
                     self.refresh_rect.mark_changed();
                     continue;
@@ -630,7 +689,53 @@ impl RdpServerDisplayUpdates for MacDisplayUpdates {
                     Some(ptr) => return Ok(Some(DisplayUpdate::RGBAPointer(ptr))),
                     None => { self.cursor = None; continue; }
                 },
-                r = tokio::time::timeout(timeout, cap.next_frame()) => match r {
+                result = completion => {
+                    let mut frame = self.pending.pop_front().unwrap();
+                    let output = match result {
+                        Ok(output) => output.ok(),
+                        Err(_) => {
+                            // Keep slow hardware flushes off the RDP I/O thread.
+                            let _ = self.with_encoder_blocking(|enc| { enc.complete_pending(); Ok(()) }).await;
+                            tokio::time::timeout(Duration::from_millis(50), &mut frame.output)
+                                .await.ok().and_then(Result::ok)
+                        }
+                    };
+                    let Some((encoded, finished)) = output else {
+                        self.pending.clear();
+                        self.cache_unsent = self.last_frame_cache.is_some();
+                        self.rebuild_encoder(false).await;
+                        continue;
+                    };
+                    let dropped = encoded.data.is_empty();
+                    if let Some(enc) = self.encoder.as_mut() {
+                        enc.pixel_buffer_completed(dropped);
+                    }
+                    // Latency is measured to the callback, not to the next poll.
+                    // Only non-overlapping hardware time counts against FPS.
+                    let start = self.last_completed.unwrap_or(frame.started).max(frame.started);
+                    let service_ms = finished.saturating_duration_since(start).as_secs_f64() * 1000.0;
+                    self.last_completed = Some(finished);
+                    if dropped {
+                        self.keyframe_requested |= frame.forced;
+                        self.cache_unsent |= self.pending.is_empty();
+                        if !frame.forced {
+                            self.bitrate_ctrl.record_frame(FrameStats {
+                                encode_ms: service_ms, frame_bytes: 0, is_keyframe: false,
+                            });
+                            self.apply_adaptive_decision().await;
+                        }
+                        continue;
+                    }
+                    let latency_ms = finished.duration_since(frame.started).as_secs_f64() * 1000.0;
+                    return Ok(Some(self.avc420_update(encoded, frame.width, frame.height, frame.capture_ms, latency_ms, service_ms).await));
+                }
+                r = capture, if !drain => match r {
+                    Ok(event) if !self.pending.is_empty() && !matches!(event,
+                        Some(macrdp_capture::CaptureEvent::Frame(CapturedFrame { data: FrameData::PixelBuffer(_), .. }))) => {
+                        // Finish the last P-frame before idle refinement or CG fallback.
+                        self.deferred_capture = Some(event);
+                        continue;
+                    }
                     Ok(Some(e)) => e,
                     Ok(None) => {
                         if let Some(update) = self.cg_fallback_update().await? {
@@ -638,6 +743,7 @@ impl RdpServerDisplayUpdates for MacDisplayUpdates {
                         }
                         continue;
                     }
+                    Err(_) if !self.pending.is_empty() => continue,
                     Err(_) => {
                         if self.cache_unsent {
                             if let Some(update) = self.flush_unsent_cache().await? {
@@ -660,12 +766,12 @@ impl RdpServerDisplayUpdates for MacDisplayUpdates {
                     if self.idle_frame_count > 0 {
                         // No forced IDR here: TCP is reliable and the reference chain is intact;
                         // an IDR after every typing pause is 5-20× a P-frame (latency spike, high QP).
-                        tracing::debug!(
-                            idle_frames = self.idle_frame_count,
-                            "Desktop active again — restoring bitrate/fps"
-                        );
+                        tracing::debug!(target: "macrdp_perf", idle_frames = self.idle_frame_count,
+                            bps = self.last_set_bitrate, fps = self.last_applied_fps,
+                            "Desktop active again — restoring bitrate/fps");
 
-                        // Reset BitrateController and restore initial bitrate/fps
+                        // Discard the partial interval covering the idle gap.
+                        self.gfx_state.lock().unwrap().take_transport_sample();
                         self.bitrate_ctrl.on_idle_recovery();
                         let bps = self.bitrate_ctrl.current_bitrate();
                         self.set_encoder_bitrate(bps);
@@ -673,10 +779,11 @@ impl RdpServerDisplayUpdates for MacDisplayUpdates {
                         if self.last_applied_fps != target_fps {
                             // While suppressed the capturer stays at 1 fps; the restore edge
                             // in `sync_suppressed` applies `last_applied_fps`.
-                            if !self.suppressed {
-                                let _ = set_fps_with_timeout(&mut self.capturer, target_fps).await;
+                            if self.suppressed || set_fps_with_timeout(&mut self.capturer, target_fps).await.is_ok() {
+                                if let Some(enc) = &mut self.encoder { enc.set_frame_rate(target_fps); }
+                                self.last_applied_fps = target_fps;
+                                self.gfx_state.lock().unwrap().set_video_rate(bps, target_fps);
                             }
-                            self.last_applied_fps = target_fps;
                         }
                     }
                     self.idle_frame_count = 0;
@@ -739,6 +846,8 @@ impl MacDisplayUpdates {
         };
         self.capture_config.pixel_format = capturer.pixel_format();
         self.capturer = capturer;
+        self.pending.clear();
+        self.deferred_capture = None;
         self.last_frame_cache = None;
         self.cache_unsent = false;
         self.idle_frame_count = 0;
@@ -778,6 +887,9 @@ impl MacDisplayUpdates {
         }
         self.suppressed = suppressed;
         if suppressed {
+            self.pending.clear();
+            self.deferred_capture = None;
+            self.keyframe_requested = true;
             tracing::info!("Client suppressed output — encoding paused, capture at 1 fps");
             if let Err(e) = set_fps_with_timeout(&mut self.capturer, 1).await {
                 tracing::warn!("Failed to lower frame rate for suppressed output: {e}");
@@ -843,7 +955,7 @@ impl MacDisplayUpdates {
         }
         let (ready, avc, ack_backlog) = {
             let gs = self.gfx_state.lock().unwrap();
-            (gs.is_ready(), gs.avc420_supported(), gs.pending_acks > max_pending_acks(gs.rtt_ewma_ms, self.last_applied_fps))
+            (gs.is_ready(), gs.avc420_supported(), gs.frame_backlogged(max_pending_acks(gs.ack_budget_ms(), self.last_applied_fps)))
         };
         // GFX still negotiating: `encode_and_send` would only re-cache the frame. After the
         // timeout it latches the bitmap fallback (and BGRA capture) and paints the frame, so a
@@ -859,9 +971,9 @@ impl MacDisplayUpdates {
         }
         let Some(frame) = self.cached_frame() else { return Ok(None) };
         let update = self.encode_and_send(frame).await?;
-        if self.cache_unsent {
-            // Replay dropped/skipped again — back off so a frame VT keeps refusing (low rate
-            // limit, 4K IDR) is not re-encoded every 100 ms / every idle event.
+        if self.cache_unsent || !self.pending.is_empty() {
+            // Arm the retry for a skipped or still pending replay. A successful
+            // hardware completion clears it at the start of the next iteration.
             self.flush_fail_streak = self.flush_fail_streak.saturating_add(1);
             self.next_flush_at = Instant::now() + flush_backoff(self.flush_fail_streak);
         }
@@ -883,6 +995,7 @@ impl MacDisplayUpdates {
             return;
         }
         if let Some(enc) = &mut self.encoder {
+            self.gfx_state.lock().unwrap().set_video_rate(bps, self.bitrate_ctrl.current_fps());
             enc.set_bitrate(bps);
             self.last_set_bitrate = bps;
         }
@@ -968,15 +1081,19 @@ impl MacDisplayUpdates {
     /// `keep_old_on_failure`: the old encoder is still usable (it only returned `Err`s) — keep
     /// it rather than losing H.264 for the rest of the session when `create_encoder` fails.
     async fn rebuild_encoder(&mut self, keep_old_on_failure: bool) {
-        match build_encoder(self.enc_params) {
+        let adaptive_qp = self.gfx_state.lock().unwrap().max_qp.is_none();
+        match build_encoder(self.enc_params, adaptive_qp) {
             None if keep_old_on_failure && self.encoder.is_some() => {
                 tracing::warn!("encoder rebuild failed — keeping the current encoder");
                 return;
             }
             enc => self.encoder = enc,
         }
+        self.pending.clear();
         self.keyframe_requested = true;
         self.last_set_bitrate = self.enc_params.bitrate;
+        self.set_encoder_bitrate(self.bitrate_ctrl.current_bitrate());
+        if let Some(enc) = &mut self.encoder { enc.set_frame_rate(self.last_applied_fps); }
 
         let zero_copy = self.wants_nv12();
         self.ensure_capture_format(zero_copy).await;
@@ -1101,32 +1218,67 @@ impl MacDisplayUpdates {
         }
     }
 
+    async fn avc420_update(
+        &mut self, encoded: macrdp_encode::EncodedFrame, width: u16, height: u16,
+        capture_ms: u64, latency_ms: f64, service_ms: f64,
+    ) -> DisplayUpdate {
+        let bytes = encoded.data.len() as u32;
+        let is_keyframe = encoded.is_keyframe;
+        {
+            let mut st = self.gfx_state.lock().unwrap();
+            st.record_encode_duration(latency_ms);
+            st.last_encode_ms = latency_ms;
+        }
+        self.bitrate_ctrl.record_frame(FrameStats { encode_ms: service_ms, frame_bytes: bytes, is_keyframe });
+        if let Some(ps) = &self.perf_stats {
+            ps.lock().unwrap().record_frame(latency_ms, bytes, is_keyframe);
+        }
+        self.apply_adaptive_decision().await;
+        if is_keyframe { self.last_idr_time = Instant::now(); }
+        DisplayUpdate::GfxFrame(GfxFrameUpdate {
+            capture_ms, h264_data: encoded.data, width, height, enc_width: encoded.width as u16,
+            enc_height: encoded.height as u16, is_keyframe, avc444: false, h264_aux: None,
+        })
+    }
+
     /// Evaluate the BitrateController window and apply any adaptive bitrate/fps changes.
     async fn apply_adaptive_decision(&mut self) {
         if !self.bitrate_ctrl.should_evaluate() {
             return;
         }
 
-        // Phase 2 RTT check
-        {
-            let gfx = self.gfx_state.lock().unwrap();
-            if gfx.rtt_ewma_ms > 0.0 {
-                self.bitrate_ctrl.update_network_rtt(gfx.rtt_ewma_ms);
-                if let Some(ps) = &self.perf_stats {
-                    ps.lock().unwrap().record_rtt(gfx.rtt_ewma_ms);
-                }
+        let (sample, rtt) = {
+            let mut gfx = self.gfx_state.lock().unwrap();
+            (gfx.take_transport_sample(), gfx.rtt_ewma_ms)
+        };
+        let udp = sample.udp_bytes.is_some();
+        self.bitrate_ctrl.record_transport(sample);
+        if rtt > 0.0 {
+            self.bitrate_ctrl.update_network_rtt(rtt);
+            if let Some(ps) = &self.perf_stats {
+                ps.lock().unwrap().record_rtt(rtt);
             }
         }
-
-        let decision = self.bitrate_ctrl.evaluate();
+        let (decision, stalled, pressure) = self.bitrate_ctrl.evaluate_window();
+        let report = self.bitrate_ctrl.bandwidth_report();
+        {
+            let mut gfx = self.gfx_state.lock().unwrap();
+            if gfx.udp_graphics() == udp {
+                gfx.delivery.record_window(stalled, pressure);
+                gfx.bandwidth = Some(report);
+            }
+        }
         self.set_encoder_bitrate(decision.bitrate_bps);
 
         if decision.fps != self.last_applied_fps {
             if let Err(e) = set_fps_with_timeout(&mut self.capturer, decision.fps).await {
                 tracing::warn!("Failed to update frame rate: {e}");
             } else {
+                if let Some(enc) = &mut self.encoder { enc.set_frame_rate(decision.fps); }
                 self.last_applied_fps = decision.fps;
-                tracing::info!(
+                self.gfx_state.lock().unwrap().set_video_rate(decision.bitrate_bps, decision.fps);
+                tracing::debug!(
+                    target: "macrdp_perf",
                     fps = decision.fps,
                     bitrate_mbps = decision.bitrate_bps as f64 / 1_000_000.0,
                     "Adaptive: fps/bitrate updated"
@@ -1266,14 +1418,16 @@ impl MacDisplayUpdates {
 
         // GFX negotiated ≠ H.264 capable: `is_ready()` only means the channel is open and caps
         // confirmed; `GfxFrame` needs `avc420_supported()`, otherwise go uncompressed.
-        let (gfx_ready, use_h264, use_444, pending_acks, max_pending) = {
+        let (gfx_ready, use_h264, use_444, pending_acks, max_pending, backlogged) = {
             let state = self.gfx_state.lock().unwrap();
+            let max_pending = max_pending_acks(state.ack_budget_ms(), self.last_applied_fps);
             (
                 state.is_ready() && !self.bitmap_fallback,
                 state.avc420_supported() && self.encoder.is_some() && !self.bitmap_fallback,
                 self.mode_444 && state.avc444_supported() && state.avc444_enabled,
                 state.pending_acks,
-                max_pending_acks(state.rtt_ewma_ms, self.last_applied_fps),
+                max_pending,
+                state.frame_backlogged(max_pending) || state.video_backlogged(),
             )
         };
 
@@ -1292,12 +1446,17 @@ impl MacDisplayUpdates {
             // Flow control: skip encoding (not just sending) while the client is behind on
             // ACKs, so the H.264 reference chain stays intact. Keyframes are never skipped,
             // and a client that stopped ACKing cannot stall us past MAX_ACK_SKIP_STREAK.
-            if pending_acks > max_pending
+            if backlogged
                 && !self.keyframe_requested
                 && self.ack_skip_streak < MAX_ACK_SKIP_STREAK
             {
                 self.ack_skip_streak += 1;
-                tracing::debug!(pending_acks, max_pending, streak = self.ack_skip_streak, "ACK backlog — skipping frame before encode");
+                self.bitrate_ctrl.record_transport_stall();
+                self.apply_adaptive_decision().await;
+                if self.ack_skip_streak == 1 {
+                    tracing::debug!(target: "macrdp_perf", pending_acks, max_pending,
+                        "Transport backlog — skipping frames before encode");
+                }
                 self.last_frame_cache = Some(CachedFrame::from_frame(&frame));
                 self.cache_unsent = true;
                 return Ok(None);
@@ -1315,9 +1474,8 @@ impl MacDisplayUpdates {
             // Taken here; re-armed below if the encode produces nothing, so the IDR is not lost.
             let mut force_kf = std::mem::replace(&mut self.keyframe_requested, false);
 
-            // One encode at a time on the blocking pool. The server can send the
-            // previous update meanwhile; encode_ms excludes the outgoing queue wait
-            // so adaptive capture pacing still measures the encoder work itself.
+            // NV12 uses hardware callbacks. CPU conversion and dual-view encoding
+            // continue to run on the blocking pool.
             if self.encoder.is_some() {
                 self.display_frame_count += 1;
                 let cache = CachedFrame::from_frame(&frame);
@@ -1404,54 +1562,42 @@ impl MacDisplayUpdates {
                     }
                 }
 
-                // AVC420 path (default or fallback from AVC444 failure): zero-copy CVPixelBuffer
-                // for VT, BGRA otherwise. Runs on the blocking pool so the single-threaded server
-                // runtime keeps handling input/ACKs meanwhile. encode_ms = wall time of this call.
+                if let CachedFrame::PixelBuffer(buffer, ..) = &cache {
+                    let (tx, output) = tokio::sync::oneshot::channel();
+                    let started = Instant::now();
+                    // Even submission can block when the hardware queue is full.
+                    // Retain the input until VT has taken its own reference.
+                    let buffer = buffer.clone_ref();
+                    let result = self.with_encoder_blocking(move |enc| {
+                        enc.submit_pixel_buffer(buffer.as_ptr(), force_kf, Box::new(move |encoded| {
+                            let _ = tx.send((encoded, Instant::now()));
+                        }))
+                    }).await;
+                    self.last_frame_cache = Some(cache);
+                    self.cache_unsent = result.is_err();
+                    if let Err(error) = result {
+                        macrdp_encode::warn_limited!(%error, "VT frame submission failed");
+                        self.keyframe_requested |= force_kf;
+                    } else {
+                        self.pending.push_back(PendingFrame {
+                            capture_ms: frame.timestamp_us / 1000,
+                            started, output, forced: force_kf, width: frame.width as u16, height: frame.height as u16,
+                        });
+                    }
+                    return Ok(None);
+                }
+
                 let input = cache.clone_ref();
                 let t0 = Instant::now();
                 let encoded = self.with_encoder_blocking(move |enc| input.encode(enc, force_kf)).await;
                 match encoded {
                     Ok(encoded) if !encoded.data.is_empty() => {
                         let encode_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                        let is_keyframe = encoded.is_keyframe;
-                        tracing::debug!(
-                            display_frame = self.display_frame_count,
-                            h264_bytes = encoded.data.len(),
-                            is_keyframe,
-                            encode_ms = format!("{:.1}", encode_ms),
-                            "Display: sending GFX frame"
-                        );
-                        {
-                            let mut st = self.gfx_state.lock().unwrap();
-                            st.record_encode_duration(encode_ms);
-                            st.last_encode_ms = encode_ms;
-                        }
-                        self.bitrate_ctrl.record_frame(FrameStats {
-                            encode_ms,
-                            frame_bytes: encoded.data.len() as u32,
-                            is_keyframe,
-                        });
-                        if let Some(ps) = &self.perf_stats {
-                            ps.lock().unwrap().record_frame(encode_ms, encoded.data.len() as u32, is_keyframe);
-                        }
-                        self.apply_adaptive_decision().await;
-                        // Cache frame for idle IDR re-encoding
                         self.last_frame_cache = Some(cache);
                         self.cache_unsent = false;
-                        if is_keyframe {
-                            self.last_idr_time = Instant::now();
-                        }
-                        return Ok(Some(DisplayUpdate::GfxFrame(GfxFrameUpdate {
-                            capture_ms: frame.timestamp_us / 1000,
-                            h264_data: encoded.data,
-                            width: frame.width as u16,
-                            height: frame.height as u16,
-                            enc_width: encoded.width as u16,
-                            enc_height: encoded.height as u16,
-                            is_keyframe,
-                            avc444: false,
-                            h264_aux: None,
-                        })));
+                        return Ok(Some(self.avc420_update(
+                            encoded, frame.width as u16, frame.height as u16, frame.timestamp_us / 1000, encode_ms, encode_ms,
+                        ).await));
                     }
                     Ok(_) => {
                         macrdp_encode::warn_limited!(

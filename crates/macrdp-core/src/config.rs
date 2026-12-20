@@ -119,9 +119,9 @@ pub struct ServerConfig {
     pub cursor_mode: Option<String>,
     /// Target bitrate in Mbps (default: auto-calculated)
     pub bitrate_mbps: Option<u32>,
-    /// Per-frame QP ceiling for the H.264 encoder (VideoToolbox `MaxAllowedFrameQP`, OpenH264
-    /// `iMaxQp`), 1-51 (default: 36). Lower = sharper static text at a higher bitrate; on a LAN
-    /// 30-32 is a good high-clarity setting.
+    /// Fixed H.264 QP ceiling (1-51). When unset, VideoToolbox starts at 36
+    /// and can relax the ceiling to 51 under rate pressure. OpenH264 uses 36.
+    /// Lower values preserve sharper text at the cost of more bits per frame.
     pub max_qp: Option<u8>,
     /// Audio forwarding configuration
     #[serde(default)]

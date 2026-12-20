@@ -204,36 +204,34 @@ fn cf_f64(v: f64) -> CFTypeRef {
 
 // --- Callback context (shared between encoder thread and VT callback thread) ---
 
-struct CallbackCtx {
-    output: std::sync::Mutex<Option<(Vec<u8>, bool)>>, // (nal_data, is_keyframe)
-    ready: std::sync::Condvar,
-    has_data: std::sync::atomic::AtomicBool,
-}
+type FrameCallback = Box<dyn FnOnce(Vec<u8>, bool) + Send>;
+
+// VideoToolbox copies sourceFrameRefCon verbatim. Use the strictly increasing
+// PTS as an opaque key so a delayed callback cannot complete a later frame.
+#[derive(Default)]
+struct CallbackCtx(std::sync::Mutex<std::collections::BTreeMap<usize, FrameCallback>>);
 
 extern "C" fn encode_callback(
-    ref_con: *mut c_void, _source: *mut c_void, status: OSStatus,
-    _info_flags: VTEncodeInfoFlags, sample_buffer: CMSampleBufferRef,
+    ref_con: *mut c_void, source: *mut c_void, status: OSStatus,
+    info_flags: VTEncodeInfoFlags, sample_buffer: CMSampleBufferRef,
 ) {
     let ctx = unsafe { &*(ref_con as *const CallbackCtx) };
-    // Every exit must signal, otherwise the encoder thread waits out its full timeout.
-    // Signalling without an output leaves the slot `None` → caller sees an empty frame.
-    // `has_data` is set while holding `output`: the waiter checks it under the same lock, so
-    // the store+notify cannot slip between its check and its wait (lost wakeup → 32 ms stall).
-    let signal_empty = || {
-        let guard = ctx.output.lock().unwrap();
-        ctx.has_data.store(true, std::sync::atomic::Ordering::Release);
-        drop(guard);
-        ctx.ready.notify_one();
-    };
+    let Some(done) = ctx.0.lock().unwrap().remove(&(source as usize)) else { return };
+    let (data, keyframe) = encoded_sample(status, info_flags, sample_buffer).unwrap_or_default();
+    done(data, keyframe);
+}
 
+fn encoded_sample(status: OSStatus, info_flags: VTEncodeInfoFlags, sample_buffer: CMSampleBufferRef) -> Option<(Vec<u8>, bool)> {
     if status != 0 || sample_buffer.is_null() {
         if status != 0 {
             warn_limited!(status, "VT encode callback error");
         } else {
-            warn_limited!("VT returned no encoded sample");
+            static LIMITER: crate::LogLimiter = crate::LogLimiter::new();
+            if LIMITER.allow() {
+                tracing::debug!(target: "macrdp_perf", info_flags, "VT returned no encoded sample");
+            }
         }
-        signal_empty();
-        return;
+        return None;
     }
 
     let mut annex_b;
@@ -244,8 +242,7 @@ extern "C" fn encode_callback(
         let block_buf = CMSampleBufferGetDataBuffer(sample_buffer);
         if block_buf.is_null() {
             warn_limited!("VT sample buffer has no data buffer");
-            signal_empty();
-            return;
+            return None;
         }
 
         let total_len = CMBlockBufferGetDataLength(block_buf);
@@ -256,8 +253,7 @@ extern "C" fn encode_callback(
         let st = CMBlockBufferGetDataPointer(block_buf, 0, &mut length, std::ptr::null_mut(), &mut data_ptr);
         if st != 0 {
             warn_limited!(status = st, "CMBlockBufferGetDataPointer failed");
-            signal_empty();
-            return;
+            return None;
         }
         // `length` is the contiguous run at offset 0; a multi-segment block buffer reports
         // less than `total_len`, so gather it into one allocation instead of reading past it.
@@ -267,8 +263,7 @@ extern "C" fn encode_callback(
             let st = CMBlockBufferCopyDataBytes(block_buf, 0, total_len, contig.as_mut_ptr() as *mut c_void);
             if st != 0 {
                 warn_limited!(status = st, "CMBlockBufferCopyDataBytes failed");
-                signal_empty();
-                return;
+                return None;
             }
         }
         let data: &[u8] = if contig.is_empty() { std::slice::from_raw_parts(data_ptr, total_len) } else { &contig };
@@ -348,13 +343,7 @@ extern "C" fn encode_callback(
         }
     }
 
-    // Signal data ready
-    {
-        let mut guard = ctx.output.lock().unwrap();
-        *guard = Some((annex_b, is_keyframe));
-        ctx.has_data.store(true, std::sync::atomic::Ordering::Release);
-    }
-    ctx.ready.notify_one();
+    Some((annex_b, is_keyframe))
 }
 
 // --- RAII guards: every `?`/early return in the encode paths releases its CF/CV objects ---
@@ -440,6 +429,9 @@ pub struct VtEncoder {
     consecutive_drops: u32,
     /// DataRateLimits currently reduced to the 1 s window alone (see `adapt_rate_limits`).
     short_window: bool,
+    adaptive_qp: bool,
+    qp_limit: u8,
+    frames_without_drops: u32,
     /// vImage SIMD converter for BGRA→NV12 acceleration.
     vimage: Option<VImageConverter>,
 }
@@ -450,11 +442,7 @@ unsafe impl Send for VtEncoder {}
 impl VtEncoder {
     pub fn new(width: u32, height: u32, fps: f32, bitrate: u32, mode_444: bool, max_qp: u8) -> Result<Self> {
 
-        let callback_ctx = Arc::new(CallbackCtx {
-            output: std::sync::Mutex::new(None),
-            ready: std::sync::Condvar::new(),
-            has_data: std::sync::atomic::AtomicBool::new(false),
-        });
+        let callback_ctx = Arc::new(CallbackCtx::default());
 
         // NV12 input for both AVC420 and AVC444 (range per `LIMITED_RANGE`).
         // AVC444 uses this single session for both streams, per MS-RDPEGFX
@@ -494,6 +482,9 @@ impl VtEncoder {
             session_bps,
             consecutive_drops: 0,
             short_window: false,
+            adaptive_qp: false,
+            qp_limit: max_qp,
+            frames_without_drops: 0,
             vimage,
         })
     }
@@ -552,10 +543,36 @@ impl VtEncoder {
         Ok(())
     }
 
+    // With too few bits per macroblock, a fixed quality floor makes VT drop
+    // motion frames. Start relaxing it below one byte per 16x16 block at the
+    // requested cadence. Six QP units double the quantization step. The
+    // encoder still chooses the actual QP, and explicit user limits win.
+    fn update_qp_ceiling(&mut self, dropped: bool) {
+        if !self.adaptive_qp { return; }
+        let blocks = self.width.div_ceil(16) * self.height.div_ceil(16);
+        let ratio = blocks as f32 * self.fps * 8.0 / self.session_bps as f32;
+        let budget_qp = (f32::from(crate::DEFAULT_MAX_QP) + 6.0 * ratio.max(1.0).log2()).round().min(51.0) as u8;
+        let qp = if dropped { 51 } else { budget_qp.max(self.qp_limit.saturating_sub(3)) };
+        self.frames_without_drops = 0;
+        if qp == self.qp_limit { return; }
+        let status = unsafe {
+            Self::set_num(self.session, kVTCompressionPropertyKey_MaxAllowedFrameQP, cf_i32(i32::from(qp)))
+        };
+        self.adaptive_qp = status == 0;
+        if self.adaptive_qp { self.qp_limit = qp; }
+        tracing::debug!(target: "macrdp_perf", qp, status, "VT motion quantization");
+    }
+
     /// Track empty results (VT dropped the frame, typically a forced IDR that overran the
     /// 100 ms DataRateLimits window). Two drops in a row → next frame runs with the 1 s window
     /// alone; the first frame that gets through restores the 100 ms cap.
     fn adapt_rate_limits(&mut self, dropped: bool) {
+        if self.adaptive_qp {
+            self.frames_without_drops += 1;
+            if dropped || self.frames_without_drops >= self.fps as u32 {
+                self.update_qp_ceiling(dropped);
+            }
+        }
         let want_short = if dropped {
             self.consecutive_drops += 1;
             self.consecutive_drops >= 2
@@ -668,6 +685,7 @@ impl VtEncoder {
                 Some(name) => name,
                 None => {
                     VTCompressionSessionInvalidate(session);
+                    CFRelease(session);
                     anyhow::bail!("VT accepted none of High/Main/Baseline H.264 profiles");
                 }
             };
@@ -958,67 +976,56 @@ impl VtEncoder {
         Ok(pb)
     }
 
-    /// Encode a single frame through a VT session and wait for the callback.
-    /// `frame_properties` is passed to VTCompressionSessionEncodeFrame (e.g. to force keyframe).
+    fn submit_frame(
+        session: VTCompressionSessionRef,
+        ctx: &CallbackCtx,
+        pixel_buffer: CVPixelBufferRef,
+        pts: CMTime,
+        duration: CMTime,
+        frame_properties: CFDictionaryRef,
+        done: FrameCallback,
+    ) -> Result<()> {
+        let key = pts.value as usize + 1;
+        // The callback may run before EncodeFrame returns. Never hold the map
+        // lock across the call. VT retains the input buffer until it is done.
+        ctx.0.lock().unwrap().insert(key, done);
+        let status = unsafe {
+            VTCompressionSessionEncodeFrame(
+                session, pixel_buffer, pts, duration,
+                frame_properties, key as *mut c_void, std::ptr::null_mut(),
+            )
+        };
+        if status != 0 {
+            ctx.0.lock().unwrap().remove(&key);
+            anyhow::bail!("VTCompressionSessionEncodeFrame failed: {status}");
+        }
+        Ok(())
+    }
+
     fn encode_session_frame(
         session: VTCompressionSessionRef,
-        ctx: &Arc<CallbackCtx>,
+        ctx: &CallbackCtx,
         pixel_buffer: CVPixelBufferRef,
         pts: CMTime,
         duration: CMTime,
         frame_count: u64,
         frame_properties: CFDictionaryRef,
     ) -> Result<(Vec<u8>, bool)> {
-        // Reset callback state
-        {
-            let mut guard = ctx.output.lock().unwrap();
-            *guard = None;
-            ctx.has_data.store(false, std::sync::atomic::Ordering::Release);
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        Self::submit_frame(session, ctx, pixel_buffer, pts, duration, frame_properties,
+            Box::new(move |data, key| { let _ = tx.send((data, key)); }))?;
+        if let Ok(frame) = rx.recv_timeout(std::time::Duration::from_millis(32)) {
+            return Ok(frame);
         }
-
-        unsafe {
-            let enc_status = VTCompressionSessionEncodeFrame(
-                session, pixel_buffer, pts, duration,
-                frame_properties, std::ptr::null_mut(), std::ptr::null_mut(),
-            );
-            if enc_status != 0 {
-                anyhow::bail!("VTCompressionSessionEncodeFrame failed: {enc_status}");
+        warn_limited!(frame = frame_count, "VT callback timeout — forcing CompleteFrames");
+        unsafe { VTCompressionSessionCompleteFrames(session, pts); }
+        match rx.recv_timeout(std::time::Duration::from_millis(50)) {
+            Ok(frame) => Ok(frame),
+            Err(_) => {
+                ctx.0.lock().unwrap().remove(&(pts.value as usize + 1));
+                anyhow::bail!("VT callback did not complete")
             }
         }
-
-        // Wait for callback (32ms — tight timeout for low-latency encoding)
-        let timed_out;
-        {
-            let guard = ctx.output.lock().unwrap();
-            let (guard2, wait_result) = ctx.ready.wait_timeout_while(
-                guard,
-                std::time::Duration::from_millis(32),
-                |_| !ctx.has_data.load(std::sync::atomic::Ordering::Acquire),
-            ).unwrap();
-            timed_out = wait_result.timed_out();
-            drop(guard2);
-        }
-
-        if timed_out {
-            warn_limited!(frame = frame_count, "VT callback timeout — forcing CompleteFrames");
-            unsafe {
-                VTCompressionSessionCompleteFrames(session, pts);
-            }
-            let guard = ctx.output.lock().unwrap();
-            let (guard2, _) = ctx.ready.wait_timeout_while(
-                guard,
-                std::time::Duration::from_millis(50),
-                |_| !ctx.has_data.load(std::sync::atomic::Ordering::Acquire),
-            ).unwrap();
-            drop(guard2);
-        }
-
-        let result = {
-            let mut guard = ctx.output.lock().unwrap();
-            guard.take().unwrap_or_default()
-        };
-
-        Ok(result)
     }
 
     /// Next (PTS, duration): PTS = real elapsed µs since `t0`, bumped by 1 µs if it would not
@@ -1145,6 +1152,35 @@ impl VideoEncoder for VtEncoder {
             width: self.width,
             height: self.height,
         })
+    }
+
+    fn submit_pixel_buffer(
+        &mut self, ptr: *mut c_void, force_keyframe: bool,
+        done: Box<dyn FnOnce(EncodedFrame) + Send>,
+    ) -> Result<()> {
+        self.pending_force_keyframe |= force_keyframe;
+        let props = self.make_force_keyframe_props();
+        let (pts, duration) = self.next_pts();
+        let (width, height) = (self.width, self.height);
+        Self::submit_frame(self.session, &self.callback_ctx, ptr, pts, duration, props.0,
+            Box::new(move |data, is_keyframe| {
+                done(EncodedFrame { data: Bytes::from(data), is_keyframe, width, height });
+            }))?;
+        self.frame_count += 1;
+        Ok(())
+    }
+
+    fn complete_pending(&mut self) {
+        unsafe { VTCompressionSessionCompleteFrames(self.session, CMTime { flags: 0, ..CMTime::make(0, 0) }); }
+    }
+
+    fn pixel_buffer_completed(&mut self, dropped: bool) {
+        self.adapt_rate_limits(dropped);
+    }
+
+    fn enable_adaptive_qp(&mut self) {
+        self.adaptive_qp = true;
+        self.update_qp_ceiling(false);
     }
 
     fn encode_pixel_buffer(&mut self, pixel_buffer_ptr: *mut c_void, force_keyframe: bool) -> Result<EncodedFrame> {
@@ -1274,6 +1310,24 @@ impl VideoEncoder for VtEncoder {
         })
     }
 
+    fn set_frame_rate(&mut self, fps: u32) {
+        // Keep the per-frame rate budget and PTS duration in step with capture.
+        // Otherwise at 20 fps VT still budgets each frame for a 60 fps stream.
+        if self.fps == fps as f32 { return; }
+        let status = unsafe {
+            Self::set_num(self.session, kVTCompressionPropertyKey_ExpectedFrameRate, cf_f64(fps as f64))
+        };
+        if status != 0 {
+            warn_limited!(status, "VT rejected live frame rate");
+            return;
+        }
+        self.fps = fps as f32;
+        self.update_qp_ceiling(false);
+        unsafe {
+            Self::set_num(self.session, kVTCompressionPropertyKey_MaxKeyFrameInterval, cf_i32(fps as i32 * 10));
+        }
+    }
+
     fn set_bitrate(&mut self, bitrate_bps: u32) {
         let bps = Self::session_bitrate(bitrate_bps, self.mode_444);
         if bps == self.session_bps {
@@ -1284,7 +1338,8 @@ impl VideoEncoder for VtEncoder {
             return;
         }
         self.session_bps = bps;
-        self.short_window = false; // apply_bitrate re-installs the 4-element limits
+        self.update_qp_ceiling(false);
+        self.short_window = false;
         tracing::debug!(bitrate_mbps = bitrate_bps as f64 / 1_000_000.0, session_mbps = bps as f64 / 1_000_000.0, "VideoToolbox bitrate updated");
     }
 
@@ -1303,6 +1358,7 @@ impl Drop for VtEncoder {
     fn drop(&mut self) {
         unsafe {
             VTCompressionSessionInvalidate(self.session);
+            CFRelease(self.session);
         }
     }
 }
@@ -1480,6 +1536,29 @@ mod tests {
             };
 
             let encoded = enc.encode_pixel_buffer(pb as *mut c_void, true).expect("encode_pixel_buffer");
+            if (w, h) == (3840, 2160) {
+                // Two in-flight frames must not overwrite each other's completion.
+                let (tx, rx) = std::sync::mpsc::channel();
+                for index in 0..2 {
+                    let tx = tx.clone();
+                    enc.submit_pixel_buffer(pb, false, Box::new(move |frame| {
+                        let _ = tx.send((index, frame));
+                    })).unwrap();
+                }
+                let wait = std::time::Duration::from_secs(2);
+                for index in 0..2 {
+                    let (received, frame) = rx.recv_timeout(wait).expect("missing VT callback");
+                    assert_eq!(received, index);
+                    assert!(!frame.data.is_empty());
+                }
+                enc.set_bitrate(2_000_000);
+                enc.set_frame_rate(20);
+                enc.submit_pixel_buffer(pb, true, Box::new(move |frame| {
+                    let _ = tx.send((2, frame));
+                })).unwrap();
+                let (_, restart) = rx.recv_timeout(wait).unwrap();
+                assert!(restart.is_keyframe && !restart.data.is_empty(), "bitrate and FPS changes must preserve forced IDRs");
+            }
             unsafe { CVPixelBufferRelease(pb); }
             assert!(encoded.is_keyframe && !encoded.data.is_empty(), "first zero-copy frame must be a non-empty IDR");
             assert_eq!((encoded.width, encoded.height), (w, h), "encoded dimensions must preserve the capture size");
