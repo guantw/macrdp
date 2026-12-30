@@ -42,6 +42,17 @@ impl NetworkQuality {
         }
     }
 
+    /// Bootstrap from connection peer IP and kernel-measured TCP handshake RTT.
+    /// VPN and overlay tunnels use private IP ranges but have WAN RTT,
+    /// so a measured TCP RTT overrides the IP-based guess.
+    pub fn from_connection(is_private: bool, tcp_rtt_ms: Option<f64>) -> Self {
+        let mut q = Self::from_ip(is_private);
+        if let Some(rtt) = tcp_rtt_ms.filter(|r| r.is_finite() && *r > 0.0) {
+            q.rtt_ms = rtt;
+        }
+        q
+    }
+
     /// Update RTT with a new EWMA sample.
     pub fn update_rtt(&mut self, rtt_ewma_ms: f64) {
         self.rtt_ms = rtt_ewma_ms;
@@ -91,6 +102,11 @@ pub struct BitrateController {
     eval_interval: Duration,
     network: NetworkQuality,
 }
+
+/// Initial bitrate cap when starting on a non-LAN / overlay link (RTT >= 10 ms)
+/// so cold start does not slam a 32+ Mbps burst into an unverified tunnel.
+const CONSERVATIVE_START_BPS: u32 = 10_000_000;
+const CONSERVATIVE_RTT_THRESHOLD_MS: f64 = 10.0;
 
 impl BitrateController {
     pub fn new(initial_bitrate: u32, target_fps: u32, network: NetworkQuality) -> Self {
@@ -204,11 +220,22 @@ impl BitrateController {
         self.clear_window();
     }
 
+    /// Cap the initial starting bitrate on high-RTT WAN or overlay links (RTT >= 10 ms)
+    /// while preserving `initial_bitrate` as the ramp-up ceiling. Real LANs (< 10 ms)
+    /// keep starting at the full configured ceiling.
+    pub fn start_conservative(&mut self) {
+        if self.network.rtt_ms >= CONSERVATIVE_RTT_THRESHOLD_MS {
+            self.current_bitrate = self.initial_bitrate.min(CONSERVATIVE_START_BPS);
+        }
+    }
+
     pub fn on_idle_recovery(&mut self) {
         self.clear_window();
-        // A typing pause does not demonstrate that a previously congested
-        // link can carry the full user ceiling.
-        self.current_bitrate = self.path.resume_rate(self.current_bitrate, self.initial_bitrate);
+        // A typing pause does not demonstrate that a previously congested or
+        // unverified WAN/overlay link can carry the full user ceiling.
+        let unverified_wan = self.network.rtt_ms >= CONSERVATIVE_RTT_THRESHOLD_MS;
+        self.current_bitrate =
+            self.path.resume_rate(self.current_bitrate, self.initial_bitrate, unverified_wan);
         self.current_fps = self.target_fps;
         self.pressure = None;
     }
@@ -547,5 +574,28 @@ mod tests {
         assert!(nq.score() >= 0.8);
         let nq = NetworkQuality::from_ip(false);
         assert!(nq.score() <= 0.5);
+    }
+
+    #[test]
+    fn overlay_private_ip_with_wan_rtt_starts_conservatively_while_true_lan_starts_full() {
+        // Private-IP overlay peer with 35 ms measured handshake RTT
+        let overlay = NetworkQuality::from_connection(true, Some(35.0));
+        let mut ctrl = BitrateController::new(32_000_000, 60, overlay);
+        ctrl.start_conservative();
+        assert_eq!(ctrl.current_bitrate(), 10_000_000);
+
+        // First idle pause before any proven capacity must not jump straight to 32 Mbps
+        ctrl.on_idle_recovery();
+        assert_eq!(ctrl.current_bitrate(), 10_000_000);
+
+        // Clean motion windows ramp up smoothly toward the 32 Mbps ceiling
+        motion(&mut ctrl, 5.0);
+        assert!(ctrl.evaluate().bitrate_bps > 10_000_000);
+
+        // Real local LAN (3 ms RTT) still starts at full ceiling
+        let lan = NetworkQuality::from_connection(true, Some(3.0));
+        let mut lan_ctrl = BitrateController::new(32_000_000, 60, lan);
+        lan_ctrl.start_conservative();
+        assert_eq!(lan_ctrl.current_bitrate(), 32_000_000);
     }
 }

@@ -722,8 +722,9 @@ impl VtEncoder {
                 tracing::warn!("{e}");
             }
             tracing::info!(bitrate_mbps = bitrate as f64 / 1_000_000.0, fps, profile, low_latency, "VT session configured");
-            // IDR every 10 seconds — P-frame chains keep bandwidth flat for static desktops
-            Self::set_num(session, kVTCompressionPropertyKey_MaxKeyFrameInterval, cf_i32(fps as i32 * 10));
+            // No periodic IDR on reliable RDP transport — P-frame chains avoid periodic
+            // 300–400 KB keyframe spikes; explicit force_keyframe handles resize/recovery.
+            Self::set_num(session, kVTCompressionPropertyKey_MaxKeyFrameInterval, cf_i32(0));
             // QP ceiling: low-latency RC otherwise lets static desktop text drift blurry (macOS 12+).
             let st = Self::set_num(session, kVTCompressionPropertyKey_MaxAllowedFrameQP, cf_i32(max_qp as i32));
             if st != 0 {
@@ -1323,9 +1324,6 @@ impl VideoEncoder for VtEncoder {
         }
         self.fps = fps as f32;
         self.update_qp_ceiling(false);
-        unsafe {
-            Self::set_num(self.session, kVTCompressionPropertyKey_MaxKeyFrameInterval, cf_i32(fps as i32 * 10));
-        }
     }
 
     fn set_bitrate(&mut self, bitrate_bps: u32) {

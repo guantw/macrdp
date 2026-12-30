@@ -70,7 +70,8 @@ fn create_oh264_encoder(fps: f32, bitrate: u32, max_qp: u8) -> Result<Encoder> {
         .scene_change_detect(false)
         .usage_type(openh264::encoder::UsageType::ScreenContentRealTime)
         .complexity(openh264::encoder::Complexity::Medium)
-        .intra_frame_period(openh264::encoder::IntraFramePeriod::from_num_frames(fps as u32 * 10))
+        // No periodic IDR on reliable RDP transport; force_keyframe handles resize/recovery.
+        .intra_frame_period(openh264::encoder::IntraFramePeriod::from_num_frames(0))
         .long_term_reference(true)
         .num_threads(threads);
 

@@ -290,7 +290,7 @@ impl RdpServerDisplay for MacDisplay {
             bitrate: self.base_bitrate,
             max_qp: max_qp.unwrap_or(macrdp_encode::DEFAULT_MAX_QP),
         };
-        let encoder = build_encoder(enc_params, max_qp.is_none());
+        let mut encoder = build_encoder(enc_params, max_qp.is_none());
         if encoder.is_some() {
             tracing::info!("H.264 encoder available — will use GFX path when client supports it");
         }
@@ -324,19 +324,38 @@ impl RdpServerDisplay for MacDisplay {
             displays: capturer.layout.available.clone(), error: None,
         };
 
-        let (peer_addr, max_pointer, suppress_notify) = {
+        let (peer_addr, tcp_rtt_ms, max_pointer, suppress_notify) = {
             let gfx = self.gfx_state.lock().unwrap();
-            (gfx.peer_addr, gfx.max_pointer_size as usize, Arc::clone(&gfx.suppress_notify))
+            (
+                gfx.peer_addr,
+                gfx.tcp_rtt_ms(),
+                gfx.max_pointer_size as usize,
+                Arc::clone(&gfx.suppress_notify),
+            )
         };
-        let network = peer_addr
-            .map(|ip| NetworkQuality::from_ip(is_private_ip(ip)))
-            .unwrap_or(NetworkQuality::from_ip(false));
+        let network = NetworkQuality::from_connection(
+            peer_addr.is_some_and(is_private_ip),
+            tcp_rtt_ms,
+        );
         let initial_fps = capture_config.frame_rate;
         let mut bitrate_ctrl = BitrateController::new(self.base_bitrate, initial_fps, network);
         bitrate_ctrl.set_video_format(enc_params.width, enc_params.height, enc_params.quality);
+        bitrate_ctrl.start_conservative();
+        let start_bitrate = bitrate_ctrl.current_bitrate();
+        if start_bitrate != self.base_bitrate {
+            if let Some(enc) = &mut encoder {
+                enc.set_bitrate(start_bitrate);
+            }
+            tracing::info!(
+                start_mbps = start_bitrate as f64 / 1_000_000.0,
+                ceiling_mbps = self.base_bitrate as f64 / 1_000_000.0,
+                tcp_rtt_ms = network.rtt_ms,
+                "Conservative cold-start bitrate applied"
+            );
+        }
         {
             let mut gfx = self.gfx_state.lock().unwrap();
-            gfx.set_video_rate(self.base_bitrate, initial_fps);
+            gfx.set_video_rate(start_bitrate, initial_fps);
             gfx.bandwidth = Some(bitrate_ctrl.bandwidth_report());
         }
 
@@ -374,7 +393,7 @@ impl RdpServerDisplay for MacDisplay {
             suppress_notify,
             cache_unsent: false,
             encode_fail_streak: 0,
-            last_set_bitrate: self.base_bitrate,
+            last_set_bitrate: start_bitrate,
             capture_format_dirty: false,
             flush_fail_streak: 0,
             next_flush_at: Instant::now(),
@@ -449,8 +468,10 @@ impl CachedFrame {
 }
 
 /// IDR keepalive interval during idle scenes. GFX frame ACKs already guarantee delivery;
-/// this is only a recovery backstop after a long static period, so keep it rare.
-const IDLE_IDR_INTERVAL: Duration = Duration::from_secs(10);
+/// this is only a rare recovery backstop after a long static period.
+const IDLE_IDR_INTERVAL: Duration = Duration::from_secs(120);
+/// Upper cap for exponential backoff on failed unsent-cache flushes.
+const FLUSH_BACKOFF_CAP: Duration = Duration::from_secs(10);
 /// Minimum interval between SCStream rebuild attempts while on the CoreGraphics fallback
 /// (each attempt runs SCShareableContent::get, which is expensive and fails for the whole
 /// lock-screen period).
@@ -560,9 +581,9 @@ const MAX_ACK_SKIP_STREAK: u32 = 10;
 /// (GFX negotiating, uncompressed throttle).
 const CACHE_FLUSH_RETRY: Duration = Duration::from_millis(100);
 /// Flush retry delay after `streak` failed replays: `CACHE_FLUSH_RETRY · 2^streak`, capped at
-/// `IDLE_IDR_INTERVAL` (a flush that keeps being dropped must not re-encode 4K every 100 ms).
+/// `FLUSH_BACKOFF_CAP` (a flush that keeps being dropped must not re-encode 4K every 100 ms).
 fn flush_backoff(streak: u32) -> Duration {
-    CACHE_FLUSH_RETRY.saturating_mul(1u32 << streak.min(16)).min(IDLE_IDR_INTERVAL)
+    CACHE_FLUSH_RETRY.saturating_mul(1u32 << streak.min(16)).min(FLUSH_BACKOFF_CAP)
 }
 /// Consecutive encoder `Err`s after which the encoder is rebuilt.
 const ENCODE_FAIL_REBUILD: u32 = 3;
@@ -1727,7 +1748,7 @@ impl MacDisplayUpdates {
 
 #[cfg(test)]
 mod tests {
-    use super::{CACHE_FLUSH_RETRY, IDLE_IDR_INTERVAL, flush_backoff, max_pending_acks};
+    use super::{CACHE_FLUSH_RETRY, FLUSH_BACKOFF_CAP, flush_backoff, max_pending_acks};
 
     #[tokio::test]
     #[ignore = "captures real screens; no listener, display-power action or input injection"]
@@ -1919,8 +1940,8 @@ mod tests {
         assert_eq!(flush_backoff(0), CACHE_FLUSH_RETRY);
         assert_eq!(flush_backoff(1), CACHE_FLUSH_RETRY * 2);
         assert_eq!(flush_backoff(3), CACHE_FLUSH_RETRY * 8);
-        assert_eq!(flush_backoff(7), IDLE_IDR_INTERVAL); // 12.8 s → capped
-        assert_eq!(flush_backoff(u32::MAX), IDLE_IDR_INTERVAL); // shift stays in range
+        assert_eq!(flush_backoff(7), FLUSH_BACKOFF_CAP); // 12.8 s → capped
+        assert_eq!(flush_backoff(u32::MAX), FLUSH_BACKOFF_CAP); // shift stays in range
     }
 
     #[test]

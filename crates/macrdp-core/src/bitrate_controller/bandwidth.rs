@@ -179,12 +179,12 @@ impl PathEstimate {
             .map_or(0, |(_, bps)| bps)
     }
 
-    pub(super) fn resume_rate(&mut self, current: u32, ceiling: u32) -> u32 {
+    pub(super) fn resume_rate(&mut self, current: u32, ceiling: u32, unverified_wan: bool) -> u32 {
         self.previous = None;
         self.clean = 0;
         self.pressure = 0;
         match self.available {
-            None if self.bottleneck.is_some() => current,
+            None if self.bottleneck.is_some() || unverified_wan => current,
             None => ceiling,
             Some((t, bps, _)) if t.elapsed() < FRESH => current.max(bps).min(ceiling),
             Some(_) => current,
