@@ -1,3 +1,4 @@
+import { useMessages } from "@/i18n";
 import type { LogEntry } from "../lib/types";
 
 interface LogEntryRowProps {
@@ -12,10 +13,10 @@ const levelColors: Record<LogEntry["level"], string> = {
   trace: "text-text-muted",
 };
 
-function formatTimestamp(ts: string): string {
+function formatTimestamp(ts: string, locale: string): string {
   try {
     const d = new Date(ts);
-    return d.toLocaleTimeString("zh-CN", {
+    return d.toLocaleTimeString(locale, {
       hour12: false,
       hour: "2-digit",
       minute: "2-digit",
@@ -27,10 +28,11 @@ function formatTimestamp(ts: string): string {
 }
 
 function LogEntryRow({ entry }: LogEntryRowProps) {
+  const t = useMessages();
   return (
     <div className="flex gap-2 px-2.5 py-1 border-b border-border font-mono text-[11px]">
       <span className="min-w-[70px] text-text-muted">
-        {formatTimestamp(entry.timestamp)}
+        {formatTimestamp(entry.timestamp, t.locale)}
       </span>
       <span className={`min-w-[40px] font-semibold ${levelColors[entry.level]}`}>
         {entry.level.toUpperCase()}

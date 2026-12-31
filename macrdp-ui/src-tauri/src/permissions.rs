@@ -1,8 +1,8 @@
 extern "C" {
-    fn macrdp_show_permission_panel(screen_capture: bool);
+    fn macrdp_show_permission_panel(screen_capture: bool, chinese: bool);
 }
 
-pub fn open_system_preferences(app: &tauri::AppHandle, pane: &str) -> Result<(), String> {
+pub fn open_system_preferences(app: &tauri::AppHandle, pane: &str, chinese: bool) -> Result<(), String> {
     let (url, screen_capture) = match pane {
         "screen_recording" | "screen_capture" => (
             "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
@@ -23,7 +23,7 @@ pub fn open_system_preferences(app: &tauri::AppHandle, pane: &str) -> Result<(),
     }
 
     // AppKit owns the floating drag source. Opening Settings never grants access.
-    app.run_on_main_thread(move || unsafe { macrdp_show_permission_panel(screen_capture) })
+    app.run_on_main_thread(move || unsafe { macrdp_show_permission_panel(screen_capture, chinese) })
         .map_err(|e| e.to_string())
 }
 

@@ -1,3 +1,4 @@
+import { useMessages } from "@/i18n";
 import { Play, Square, Loader2 } from "lucide-react";
 import type { ServerStatus } from "../lib/types";
 import { RestartServerButton } from "./RestartServerButton";
@@ -23,37 +24,31 @@ function formatUptime(seconds: number): string {
 
 const statusConfig: Record<
   StatusBarProps["state"],
-  { dotClass: string; glowColor: string; label: string }
+  { dotClass: string; glowColor: string }
 > = {
   running: {
     dotClass: "bg-green",
     glowColor: "0 0 6px var(--color-green)",
-    label: "运行中",
   },
   starting: {
     dotClass: "bg-yellow",
     glowColor: "0 0 6px var(--color-yellow)",
-    label: "启动中...",
   },
   restarting: {
     dotClass: "bg-yellow",
     glowColor: "0 0 6px var(--color-yellow)",
-    label: "重启中...",
   },
   stopping: {
     dotClass: "bg-yellow",
     glowColor: "0 0 6px var(--color-yellow)",
-    label: "停止中...",
   },
   stopped: {
     dotClass: "bg-text-muted",
     glowColor: "none",
-    label: "已停止",
   },
   error: {
     dotClass: "bg-red",
     glowColor: "0 0 6px var(--color-red)",
-    label: "错误",
   },
 };
 
@@ -67,6 +62,7 @@ function StatusBar({
   temporaryPassword,
   onStop,
 }: StatusBarProps) {
+  const t = useMessages();
   const config = statusConfig[state];
   const isError = state === "error";
   const isLoading = state === "starting" || state === "stopping" || state === "restarting";
@@ -88,7 +84,7 @@ function StatusBar({
           />
         )}
         <span className="text-sm font-medium truncate">
-          {isError && errorMessage ? errorMessage : config.label}
+          {isError && errorMessage ? errorMessage : t[state]}
         </span>
         {!isError && (
           <div className="flex items-center gap-2 text-xs text-text-muted">
@@ -115,7 +111,7 @@ function StatusBar({
             ) : (
               <Square className="h-3 w-3" />
             )}
-            {state === "stopping" ? "停止中..." : "停止"}
+            {state === "stopping" ? t.stopping : t.stop}
           </button>
         ) : (
           <button
@@ -128,7 +124,7 @@ function StatusBar({
             ) : (
               <Play className="h-3 w-3" />
             )}
-            {isLoading ? "启动中..." : "启动"}
+            {isLoading ? t.starting : t.start}
           </button>
         )}
       </div>

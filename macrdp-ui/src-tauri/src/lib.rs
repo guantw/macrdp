@@ -135,6 +135,7 @@ pub fn run() {
             commands::get_metrics,
             commands::get_connections,
             commands::get_permissions,
+            commands::get_language,
             commands::get_config,
             commands::get_display_state,
             commands::get_privacy_screen_state,

@@ -1,3 +1,4 @@
+import { useMessages } from "@/i18n";
 import { useState, useEffect } from "react";
 import { useServerStatus } from "../hooks/useServerStatus";
 import { useMetrics } from "../hooks/useMetrics";
@@ -14,6 +15,7 @@ import EmptyState from "../components/EmptyState";
 import type { UiConfig } from "../lib/types";
 
 function Dashboard() {
+  const t = useMessages();
   const { status, startServer, stopServer, restartServer } = useServerStatus();
   const { metrics, stale, frameAckMs } = useMetrics();
   const connections = useConnections();
@@ -70,22 +72,20 @@ function Dashboard() {
 
       <div className="flex gap-3">
         <ChartPanel
-          title="视频码率"
-          value={avgBitrate != null ? `平均 ${avgBitrate} Mbps` : undefined}
+          title={t.bitrateChart}
+          value={avgBitrate != null ? t.averageRate(avgBitrate) : undefined}
           valueColor="var(--color-green)"
           empty={chartsEmpty}
-          emptyText="等待数据..."
         >
           <AreaChart data={bitrateHistory} color="var(--color-green)" height={72} />
           <TimeAxis samples={bitrateHistory.length} />
         </ChartPanel>
 
         <ChartPanel
-          title="编码耗时"
+          title={t.encodeTime}
           value={avgEncodeMs != null ? `${avgEncodeMs.toFixed(1)} ms` : undefined}
           valueColor="var(--color-orange)"
           empty={!metricsAvailable || !encodeHistory.some(ms => ms !== null)}
-          emptyText="等待数据..."
         >
           <AreaChart data={encodeHistory} color="var(--color-orange)" height={72} />
           <TimeAxis samples={encodeHistory.length} />
@@ -95,25 +95,25 @@ function Dashboard() {
       <div className="flex gap-2">
         <MetricCard
           value={metricsAvailable ? metrics.fps : null}
-          label="实际帧率"
+          label={t.actualFps}
           formatter={(v) => `${v} FPS`}
           color="blue"
         />
         <MetricCard
           value={metricsAvailable ? metrics.net_ms : null}
-          label="网络往返"
+          label={t.networkRtt}
           color="neutral"
           formatter={(v) => `${v.toFixed(1)} ms`}
         />
         <MetricCard
           value={connected ? frameAckMs : null}
-          label="画面确认"
+          label={t.frameAck}
           color="neutral"
           formatter={(v) => `${v.toFixed(1)} ms`}
         />
         <MetricCard
           value={status.running ? connections.length : null}
-          label="连接数"
+          label={t.connections}
           color="neutral"
         />
       </div>
@@ -121,7 +121,7 @@ function Dashboard() {
       <div className="bg-card rounded-[8px] p-3">
         <div className="flex items-center gap-2 mb-2">
           <span className="text-[11px] text-text-muted font-medium">
-            活跃连接
+            {t.activeConnections}
           </span>
           <span className="text-accent bg-accent/10 rounded-full px-2 text-[10px]">
             {connections.length}
@@ -137,7 +137,7 @@ function Dashboard() {
             ))}
           </div>
         ) : (
-          <EmptyState message="暂无活跃连接" />
+          <EmptyState message={t.noActive} />
         )}
       </div>
     </div>
@@ -145,9 +145,10 @@ function Dashboard() {
 }
 
 function TimeAxis({ samples }: { samples: number }) {
+  const t = useMessages();
   return (
     <div className="flex justify-between text-[11px] text-text-muted mt-1">
-      <span>{samples > 1 && `${samples} 秒前`}</span><span>现在</span>
+      <span>{samples > 1 && t.secondsAgo(samples)}</span><span>{t.now}</span>
     </div>
   );
 }

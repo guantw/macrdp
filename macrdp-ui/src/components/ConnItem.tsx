@@ -1,3 +1,4 @@
+import { useMessages } from "@/i18n";
 import { Connection } from "../lib/types";
 
 interface ConnItemProps {
@@ -30,6 +31,7 @@ function getIndicatorColor(connectedAt: string): string {
 }
 
 function ConnItem({ connection }: ConnItemProps) {
+  const t = useMessages();
   const { client_name, client_ip, connected_at, bytes_total } = connection;
   const indicatorColor = getIndicatorColor(connected_at);
 
@@ -50,7 +52,7 @@ function ConnItem({ connection }: ConnItemProps) {
         <span className="text-[11px] font-medium text-text">
           {formatBytes(bytes_total)}
         </span>
-        <span className="text-[10px] text-text-muted">Traffic</span>
+        <span className="text-[10px] text-text-muted">{t.traffic}</span>
       </div>
     </div>
   );

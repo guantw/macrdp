@@ -1,3 +1,4 @@
+import { useMessages } from "@/i18n";
 import { useState, useEffect } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { AlertTriangle, X } from "lucide-react";
@@ -19,61 +20,67 @@ import { useTheme } from "../contexts/ThemeContext";
 import { DisplaySelector } from "../components/DisplaySelector";
 import { PrivacyScreenControl } from "../components/PrivacyScreenControl";
 
-const categories = [
-  { id: "rdp", label: "RDP 服务" },
-  { id: "network", label: "网络" },
-  { id: "security", label: "安全" },
-  { id: "display", label: "显示" },
-  { id: "general", label: "通用" },
-] as const;
-
-type CategoryId = (typeof categories)[number]["id"];
-
-const selectItems = {
-  transport: [
-    { value: "auto", label: "自动选择" },
-    { value: "tcp", label: "仅 TCP" },
-    { value: "prefer_udp", label: "优先 UDP" },
-  ],
-  encoder: [
-    { value: "auto", label: "自动选择" },
-    { value: "software", label: "软件编码" },
-    { value: "hardware", label: "硬件加速" },
-  ],
-  bitrate: [2, 4, 8, 16, 32].map((value) => ({ value: String(value), label: `${value} Mbps` })),
-  frameRate: [30, 60, 120].map((value) => ({ value: String(value), label: `${value} 帧/秒` })),
-  chroma: [
-    { value: "avc420", label: "标准色彩（4:2:0）" },
-    { value: "avc444", label: "完整色彩（4:4:4）" },
-  ],
-  disconnect: [
-    { value: "none", label: "保持现状" },
-    { value: "restore", label: "恢复连接前状态" },
-    { value: "sleep_display", label: "仅关闭显示器" },
-    { value: "lock", label: "仅锁定屏幕" },
-    { value: "lock_and_sleep_display", label: "锁定并关闭显示器" },
-  ],
-  resolution: [
-    { value: "auto", label: "自动跟随屏幕" },
-    ...["7680x4320", "5120x2880", "3840x2160", "2560x1600", "2560x1440", "2048x1536",
-      "1920x1440", "1920x1200", "1920x1080", "1680x1050", "1600x1200", "1600x1024",
-      "1600x900", "1440x1080", "1366x768"].map((value) => ({ value, label: value.replace("x", " × ") })),
-  ],
-  logLevel: [
-    { value: "trace", label: "详细" },
-    { value: "debug", label: "调试" },
-    { value: "info", label: "信息" },
-    { value: "warn", label: "警告" },
-    { value: "error", label: "错误" },
-  ],
-  theme: [
-    { value: "system", label: "跟随系统" },
-    { value: "light", label: "浅色" },
-    { value: "dark", label: "深色" },
-  ],
-};
-
 function Settings() {
+  const t = useMessages();
+  const categories = [
+    { id: "rdp", label: t.rdp },
+    { id: "network", label: t.network },
+    { id: "security", label: t.security },
+    { id: "display", label: t.display },
+    { id: "general", label: t.general },
+  ] as const;
+
+  type CategoryId = (typeof categories)[number]["id"];
+
+  const selectItems = {
+    transport: [
+      { value: "auto", label: t.auto },
+      { value: "tcp", label: t.tcpOnly },
+      { value: "prefer_udp", label: t.preferUdp },
+    ],
+    encoder: [
+      { value: "auto", label: t.auto },
+      { value: "software", label: t.software },
+      { value: "hardware", label: t.hardware },
+    ],
+    bitrate: [2, 4, 8, 16, 32].map((value) => ({ value: String(value), label: `${value} Mbps` })),
+    frameRate: [30, 60, 120].map((value) => ({ value: String(value), label: t.fps(value) })),
+    chroma: [
+      { value: "avc420", label: t.standard },
+      { value: "avc444", label: t.fullColor },
+    ],
+    disconnect: [
+      { value: "none", label: t.keep },
+      { value: "restore", label: t.restore },
+      { value: "sleep_display", label: t.sleep },
+      { value: "lock", label: t.lock },
+      { value: "lock_and_sleep_display", label: t.lockAndSleep },
+    ],
+    resolution: [
+      { value: "auto", label: t.autoDisplay },
+      ...["7680x4320", "5120x2880", "3840x2160", "2560x1600", "2560x1440", "2048x1536",
+        "1920x1440", "1920x1200", "1920x1080", "1680x1050", "1600x1200", "1600x1024",
+        "1600x900", "1440x1080", "1366x768"].map((value) => ({ value, label: value.replace("x", " × ") })),
+    ],
+    logLevel: [
+      { value: "trace", label: t.trace },
+      { value: "debug", label: t.debug },
+      { value: "info", label: t.info },
+      { value: "warn", label: t.warn },
+      { value: "error", label: t.error },
+    ],
+    language: [
+      { value: "system", label: t.system },
+      { value: "zh", label: "简体中文" },
+      { value: "en", label: "English" },
+    ],
+    theme: [
+      { value: "system", label: t.system },
+      { value: "light", label: t.light },
+      { value: "dark", label: t.dark },
+    ],
+  };
+
   const [config, setConfig] = useState<UiConfig | null>(null);
   const [portDraft, setPortDraft] = useState<string | null>(null);
   const [launchAtLogin, setLaunchAtLogin] = useState<boolean | null>(null);
@@ -84,7 +91,7 @@ function Settings() {
   const { theme, setTheme } = useTheme();
 
   useEffect(() => {
-    api.getConfig().then(setConfig).catch((err) => setError(`读取设置失败：${err}`));
+    api.getConfig().then(setConfig).catch((err) => setError(t.loadConfigError(err)));
   }, []);
 
   useEffect(() => {
@@ -94,7 +101,7 @@ function Settings() {
 
   useEffect(() => {
     if (activeCategory === "general") {
-      api.getAutostart().then(setLaunchAtLogin).catch((err) => setError(`读取登录启动项失败：${err}`));
+      api.getAutostart().then(setLaunchAtLogin).catch((err) => setError(t.loadLoginError(err)));
     }
   }, [activeCategory]);
 
@@ -107,7 +114,7 @@ function Settings() {
       }
       setConfig((prev) => (prev ? { ...prev, [key]: value } : prev));
     } catch (err) {
-      setError(`保存设置失败：${err}`);
+      setError(t.saveConfigError(err));
     }
   };
 
@@ -118,7 +125,7 @@ function Settings() {
       await api.setAutostart(enabled);
       setLaunchAtLogin(enabled);
     } catch (err) {
-      setError(`更新登录启动项失败：${err}`);
+      setError(t.saveLoginError(err));
     } finally {
       setSavingLogin(false);
     }
@@ -127,7 +134,7 @@ function Settings() {
   if (!config) {
     return (
       <div className="flex items-center justify-center py-20 text-sm text-text-muted">
-        {error || "加载配置中..."}
+        {error || t.loadingConfig}
       </div>
     );
   }
@@ -163,12 +170,13 @@ function Settings() {
             <AlertTriangle className="h-4 w-4 text-yellow-600 dark:text-yellow-400" />
             <AlertDescription className="flex items-center justify-between">
               <span className="text-yellow-800 dark:text-yellow-300 text-xs">
-                部分配置需重启服务后生效
+                {t.restartRequired}
               </span>
               <Button
                 variant="ghost"
                 size="sm"
                 className="h-6 w-6 p-0 text-yellow-700 hover:text-yellow-900 dark:text-yellow-400"
+                aria-label={t.dismiss}
                 onClick={() => setRestartRequired(false)}
               >
                 <X className="h-3.5 w-3.5" />
@@ -178,14 +186,14 @@ function Settings() {
         )}
 
         {activeCategory === "rdp" && (
-          <CategorySection title="RDP 服务">
-            <SettingRow label="编码器">
+          <CategorySection title={t.rdp}>
+            <SettingRow label={t.encoder}>
               <Select
                 items={selectItems.encoder}
                 value={config.encoder}
                 onValueChange={(v) => updateConfig("encoder", v)}
               >
-                <SelectTrigger className="h-7 w-[120px] text-xs" aria-label="编码器">
+                <SelectTrigger className="h-7 w-[120px] text-xs" aria-label={t.encoder}>
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -196,14 +204,14 @@ function Settings() {
               </Select>
             </SettingRow>
 
-            <SettingRow label="比特率">
+            <SettingRow label={t.bitrate}>
               <Select
                 items={selectItems.bitrate}
                 itemToStringLabel={(value) => `${value} Mbps`}
                 value={String(config.bitrate_mbps)}
                 onValueChange={(v) => updateConfig("bitrate_mbps", Number(v))}
               >
-                <SelectTrigger className="h-7 w-[120px] text-xs" aria-label="比特率">
+                <SelectTrigger className="h-7 w-[120px] text-xs" aria-label={t.bitrate}>
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -214,14 +222,14 @@ function Settings() {
               </Select>
             </SettingRow>
 
-            <SettingRow label="帧率">
+            <SettingRow label={t.frameRate}>
               <Select
                 items={selectItems.frameRate}
-                itemToStringLabel={(value) => `${value} 帧/秒`}
+                itemToStringLabel={(value) => t.fps(value)}
                 value={String(config.frame_rate)}
                 onValueChange={(v) => updateConfig("frame_rate", Number(v))}
               >
-                <SelectTrigger className="h-7 w-[120px] text-xs" aria-label="帧率">
+                <SelectTrigger className="h-7 w-[120px] text-xs" aria-label={t.frameRate}>
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -232,13 +240,13 @@ function Settings() {
               </Select>
             </SettingRow>
 
-            <SettingRow label="色度模式">
+            <SettingRow label={t.chroma}>
               <Select
                 items={selectItems.chroma}
                 value={config.chroma_mode}
                 onValueChange={(v) => updateConfig("chroma_mode", v)}
               >
-                <SelectTrigger className="h-7 w-[180px] text-xs" aria-label="色度模式">
+                <SelectTrigger className="h-7 w-[180px] text-xs" aria-label={t.chroma}>
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -252,8 +260,8 @@ function Settings() {
         )}
 
         {activeCategory === "network" && (
-          <CategorySection title="网络">
-            <SettingRow label="端口">
+          <CategorySection title={t.network}>
+            <SettingRow label={t.port}>
               <Input
                 type="number"
                 min={0}
@@ -268,7 +276,7 @@ function Settings() {
                   if (portDraft === null) return;
                   setPortDraft(null);
                   if (!e.currentTarget.validity.valid) {
-                    setError("端口必须是 0 到 65535 之间的整数");
+                    setError(t.invalidPort);
                     return;
                   }
                   const port = e.currentTarget.valueAsNumber;
@@ -278,13 +286,13 @@ function Settings() {
               />
             </SettingRow>
 
-            <SettingRow label="画面传输">
+            <SettingRow label={t.transport}>
               <Select
                 items={selectItems.transport}
                 value={config.transport}
                 onValueChange={(v) => updateConfig("transport", v)}
               >
-                <SelectTrigger className="h-7 w-[120px] text-xs" aria-label="画面传输">
+                <SelectTrigger className="h-7 w-[120px] text-xs" aria-label={t.transport}>
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -295,7 +303,7 @@ function Settings() {
               </Select>
             </SettingRow>
 
-            <SettingRow label="绑定地址">
+            <SettingRow label={t.bindAddress}>
               <Input
                 type="text"
                 value={config.bind_address}
@@ -310,7 +318,7 @@ function Settings() {
               />
             </SettingRow>
 
-            <SettingRow label="最大连接数">
+            <SettingRow label={t.maxConnections}>
               <Input
                 type="number"
                 value={config.max_connections}
@@ -321,7 +329,7 @@ function Settings() {
               />
             </SettingRow>
 
-            <SettingRow label="空闲超时 (秒)">
+            <SettingRow label={t.idleTimeout}>
               <Input
                 type="number"
                 value={config.idle_timeout_secs}
@@ -335,8 +343,8 @@ function Settings() {
         )}
 
         {activeCategory === "security" && (
-          <CategorySection title="安全">
-            <SettingRow label="用户名">
+          <CategorySection title={t.security}>
+            <SettingRow label={t.username}>
               <Input
                 type="text"
                 value={config.username}
@@ -350,7 +358,7 @@ function Settings() {
               />
             </SettingRow>
 
-            <SettingRow label="密码">
+            <SettingRow label={t.password}>
               <Input
                 type="password"
                 value={config.password}
@@ -364,13 +372,13 @@ function Settings() {
               />
             </SettingRow>
 
-            <SettingRow label="远控结束后">
+            <SettingRow label={t.disconnect}>
               <Select
                 items={selectItems.disconnect}
                 value={config.disconnect_action}
                 onValueChange={(v) => updateConfig("disconnect_action", v)}
               >
-                <SelectTrigger className="h-7 w-[180px] text-xs" aria-label="远控结束后">
+                <SelectTrigger className="h-7 w-[200px] text-xs" aria-label={t.disconnect}>
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -384,16 +392,16 @@ function Settings() {
         )}
 
         {activeCategory === "display" && (
-          <CategorySection title="显示">
+          <CategorySection title={t.display}>
             <div className="bg-card rounded-[6px] px-3 py-2"><DisplaySelector /></div>
             <div className="bg-card rounded-[6px] px-3 py-2"><PrivacyScreenControl /></div>
-            <SettingRow label="分辨率">
+            <SettingRow label={t.resolution}>
               <Select
                 items={selectItems.resolution}
                 value={config.resolution || "auto"}
                 onValueChange={(v) => updateConfig("resolution", v)}
               >
-                <SelectTrigger className="h-7 w-[180px] text-xs" aria-label="分辨率">
+                <SelectTrigger className="h-7 w-[180px] text-xs" aria-label={t.resolution}>
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -404,7 +412,7 @@ function Settings() {
               </Select>
             </SettingRow>
 
-            <SettingRow label="显示光标">
+            <SettingRow label={t.showCursor}>
               <Switch
                 checked={config.show_cursor}
                 onCheckedChange={(checked) => updateConfig("show_cursor", checked)}
@@ -414,39 +422,39 @@ function Settings() {
         )}
 
         {activeCategory === "general" && (
-          <CategorySection title="通用">
-            <SettingRow label="登录时自动打开 macrdp">
+          <CategorySection title={t.general}>
+            <SettingRow label={t.launchAtLogin}>
               <Switch
-                aria-label="登录时自动打开 macrdp"
+                aria-label={t.launchAtLogin}
                 checked={launchAtLogin ?? false}
                 disabled={launchAtLogin === null || savingLogin}
                 onCheckedChange={handleAutostart}
               />
             </SettingRow>
 
-            <SettingRow label="打开 macrdp 时启动 RDP 服务">
+            <SettingRow label={t.startOnLaunch}>
               <Switch
-                aria-label="打开 macrdp 时启动 RDP 服务"
+                aria-label={t.startOnLaunch}
                 checked={config.start_server_on_launch}
                 onCheckedChange={(enabled) => updateConfig("start_server_on_launch", enabled)}
               />
             </SettingRow>
 
-            <SettingRow label="静默启动">
+            <SettingRow label={t.silent}>
               <Switch
-                aria-label="静默启动"
+                aria-label={t.silent}
                 checked={config.silent_start}
                 onCheckedChange={(enabled) => updateConfig("silent_start", enabled)}
               />
             </SettingRow>
 
-            <SettingRow label="日志级别">
+            <SettingRow label={t.logLevel}>
               <Select
                 items={selectItems.logLevel}
                 value={config.log_level}
                 onValueChange={(v) => updateConfig("log_level", v)}
               >
-                <SelectTrigger className="h-7 w-[120px] text-xs" aria-label="日志级别">
+                <SelectTrigger className="h-7 w-[120px] text-xs" aria-label={t.logLevel}>
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -457,7 +465,24 @@ function Settings() {
               </Select>
             </SettingRow>
 
-            <SettingRow label="主题">
+            <SettingRow label={t.language}>
+              <Select
+                items={selectItems.language}
+                value={config.language}
+                onValueChange={(value) => { if (value) updateConfig("language", value); }}
+              >
+                <SelectTrigger className="h-7 w-[120px] text-xs" aria-label={t.language}>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {selectItems.language.map((item) => (
+                    <SelectItem key={item.value} value={item.value}>{item.label}</SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </SettingRow>
+
+            <SettingRow label={t.theme}>
               <Select
                 items={selectItems.theme}
                 value={theme}
@@ -465,7 +490,7 @@ function Settings() {
                   if (v) setTheme(v as "system" | "light" | "dark");
                 }}
               >
-                <SelectTrigger className="h-7 w-[120px] text-xs" aria-label="主题">
+                <SelectTrigger className="h-7 w-[120px] text-xs" aria-label={t.theme}>
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>

@@ -1,3 +1,4 @@
+import { useMessages } from "@/i18n";
 import { useEffect, useState } from "react";
 import { getVersion } from "@tauri-apps/api/app";
 import { ArrowUpRight, LoaderCircle } from "lucide-react";
@@ -8,6 +9,7 @@ const appIcon = new URL("../../src-tauri/icons/128x128.png", import.meta.url).hr
 type UpdateState = UpdateResult | { status: "idle" | "checking" | "error" };
 
 function About() {
+  const t = useMessages();
   const [version, setVersion] = useState<string | null>();
   const [update, setUpdate] = useState<UpdateState>({ status: "idle" });
   const [linkFailed, setLinkFailed] = useState(false);
@@ -33,13 +35,13 @@ function About() {
         <img src={appIcon} alt="" className="mx-auto mb-2 size-20" />
         <h1 className="text-lg font-semibold text-text">MacRDP</h1>
         <div className="mt-0.5 text-xs text-text-muted">
-          {version === null ? "无法读取版本" : `版本 ${version ?? "…"}`}
+          {version === null ? t.noVersion : t.version(version ?? "…")}
         </div>
 
         <div className="mt-4 flex items-center justify-center gap-2">
           {update.status === "available" ? (
             <Button size="sm" onClick={() => openLink("download")}>
-              前往下载 v{update.version}
+              {t.download(update.version)}
               <ArrowUpRight />
             </Button>
           ) : (
@@ -50,13 +52,13 @@ function About() {
               disabled={update.status === "checking"}
             >
               {update.status === "checking" && <LoaderCircle className="animate-spin" />}
-              {update.status === "checking" ? "检查中…" : "检查更新"}
+              {update.status === "checking" ? t.checkingUpdates : t.checkUpdates}
             </Button>
           )}
           <span role="status" className="text-xs text-text-muted">
-            {update.status === "unpublished" && "暂无正式版本"}
-            {update.status === "current" && "已是最新版本"}
-            {update.status === "error" && "检查失败，请重试"}
+            {update.status === "unpublished" && t.unpublished}
+            {update.status === "current" && t.upToDate}
+            {update.status === "error" && t.updateError}
           </span>
         </div>
 
@@ -70,10 +72,10 @@ function About() {
             GitHub
           </button>
           <button className="hover:underline" onClick={() => openLink("license")}>
-            开源许可
+            {t.license}
           </button>
         </div>
-        {linkFailed && <p role="alert" className="mt-2 text-xs text-red">无法打开浏览器</p>}
+        {linkFailed && <p role="alert" className="mt-2 text-xs text-red">{t.browserError}</p>}
       </div>
     </div>
   );

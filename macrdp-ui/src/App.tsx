@@ -1,3 +1,4 @@
+import { useMessages } from "@/i18n";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Routes, Route, useNavigate } from "react-router-dom";
 import Sidebar from "./components/Sidebar";
@@ -14,6 +15,7 @@ import type { PermissionStatus } from "./lib/types";
 import { ThemeProvider } from "./contexts/ThemeContext";
 
 function MainLayout() {
+  const t = useMessages();
   const [initialized, setInitialized] = useState(false);
   const [permissions, setPermissions] = useState<PermissionStatus | null>();
   const checkId = useRef(0);
@@ -62,7 +64,7 @@ function MainLayout() {
   if (!initialized) {
     return (
       <div className="flex h-screen w-screen items-center justify-center bg-bg">
-        <span className="text-sm text-text-muted">加载中...</span>
+        <span className="text-sm text-text-muted">{t.loading}</span>
       </div>
     );
   }

@@ -1,13 +1,9 @@
+import { useMessages } from "@/i18n";
 import { useState } from "react";
 import { ArrowUpRight, Check, ChevronRight, FolderSearch, Monitor, MousePointer2, RefreshCw } from "lucide-react";
 import { Button } from "../components/ui/button";
 import { api } from "../lib/ipc";
 import type { PermissionStatus } from "../lib/types";
-
-const permissionDefs = [
-  { key: "screen_capture", name: "屏幕录制", icon: Monitor },
-  { key: "accessibility", name: "辅助功能", icon: MousePointer2 },
-] as const;
 
 interface PermissionsProps {
   permissions?: PermissionStatus | null;
@@ -15,13 +11,19 @@ interface PermissionsProps {
 }
 
 function Permissions({ permissions, onRefresh }: PermissionsProps) {
+  const t = useMessages();
+  const permissionDefs = [
+    { key: "screen_capture", name: t.screenRecording, icon: Monitor },
+    { key: "accessibility", name: t.accessibility, icon: MousePointer2 },
+  ] as const;
+
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState("");
 
   return (
     <div className="flex flex-col gap-3 p-4">
       <div className="flex items-center justify-between">
-        <h1 className="text-base font-semibold text-text">权限</h1>
+        <h1 className="text-base font-semibold text-text">{t.permissions}</h1>
         <Button
           size="xs"
           variant="ghost"
@@ -33,15 +35,15 @@ function Permissions({ permissions, onRefresh }: PermissionsProps) {
           }}
         >
           <RefreshCw className={refreshing ? "animate-spin" : ""} />
-          重新检测
+          {t.recheck}
         </Button>
       </div>
 
       {permissionDefs.map(({ key, name, icon: Icon }) => {
         const granted = permissions?.[key];
-        let status = granted ? "已授权" : "当前应用未获授权";
-        if (permissions === undefined) status = "检测中…";
-        if (permissions === null) status = "检测失败";
+        let status = granted ? t.granted : t.notGranted;
+        if (permissions === undefined) status = t.checking;
+        if (permissions === null) status = t.checkFailed;
         return (
           <div key={key} className="flex items-center gap-2.5 rounded-[8px] bg-card p-3">
             <Icon size={20} className="text-text-muted" />
@@ -55,15 +57,15 @@ function Permissions({ permissions, onRefresh }: PermissionsProps) {
             <Button
               size="xs"
               variant={granted === false ? "default" : "outline"}
-              aria-label={`打开${name}设置`}
+              aria-label={t.openPane(name)}
               onClick={() => {
                 setError("");
                 api.openSystemPreferences(key).catch(() => {
-                  setError(`无法打开${name}设置，请从系统设置的“隐私与安全性”中打开。`);
+                  setError(t.paneError(name));
                 });
               }}
             >
-              打开系统设置
+              {t.openPreferences}
               <ArrowUpRight />
             </Button>
           </div>
@@ -73,14 +75,14 @@ function Permissions({ permissions, onRefresh }: PermissionsProps) {
       <details className="group rounded-[8px] bg-card text-xs text-text">
         <summary className="flex cursor-pointer list-none items-center gap-1.5 p-3 font-medium [&::-webkit-details-marker]:hidden">
           <ChevronRight size={14} className="text-text-muted group-open:rotate-90" />
-          系统开关已打开，仍无法录屏或控制？
+          {t.permissionQuestion}
         </summary>
         <div className="space-y-2 px-3 pb-3 pl-8 leading-relaxed text-text-secondary">
-          <p>若系统提示重新打开应用，请先按提示操作。仍未授权时，系统可能保留了旧版记录。重新授权可能中断远控，请在 Mac 本机操作。</p>
+          <p>{t.permissionHelp}</p>
           <ol className="list-decimal space-y-1 pl-4">
-            <li>点击对应的“打开系统设置”。若 macrdp 的开关已打开但仍无效，选中旧条目并点“−”移除。</li>
+            <li>{t.removeOld}</li>
             <li>
-              从浮窗将 macrdp 拖入权限列表。若无法拖入，点“+”添加当前应用。
+              {t.dragApp}
               <div className="mt-2 mb-2">
                 <Button
                   size="xs"
@@ -88,16 +90,16 @@ function Permissions({ permissions, onRefresh }: PermissionsProps) {
                   onClick={() => {
                     setError("");
                     api.revealCurrentApp().catch(() => {
-                      setError("无法在访达中定位当前应用，请点“+”选择正在使用的 macrdp.app。");
+                      setError(t.finderError);
                     });
                   }}
                 >
                   <FolderSearch />
-                  在访达中显示当前应用
+                  {t.reveal}
                 </Button>
               </div>
             </li>
-            <li>打开 macrdp 的开关，返回这里会自动检测。</li>
+            <li>{t.enableApp}</li>
           </ol>
         </div>
       </details>

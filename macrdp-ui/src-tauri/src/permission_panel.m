@@ -1,9 +1,14 @@
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
 
+bool macrdp_prefers_chinese(void) {
+    return [NSBundle.mainBundle.preferredLocalizations.firstObject hasPrefix:@"zh"];
+}
+
 // Use a native file drag so Settings receives the running bundle's URL.
 @interface MacrdpPermissionView : NSView <NSDraggingSource, NSWindowDelegate>
 @property(nonatomic, strong) NSTimer *timer;
+@property(nonatomic, strong) NSTextField *hint;
 @end
 
 @implementation MacrdpPermissionView
@@ -18,10 +23,11 @@
         name.font = [NSFont systemFontOfSize:14 weight:NSFontWeightSemibold];
         name.frame = NSMakeRect(68, 35, 160, 20);
         [self addSubview:name];
-        NSTextField *hint = [NSTextField labelWithString:@"拖入权限列表，再打开开关"];
+        NSTextField *hint = [NSTextField labelWithString:@""];
+        self.hint = hint;
         hint.font = [NSFont systemFontOfSize:12];
         hint.textColor = NSColor.secondaryLabelColor;
-        hint.frame = NSMakeRect(68, 14, 160, 18);
+        hint.frame = NSMakeRect(68, 14, frame.size.width - 80, 18);
         [self addSubview:hint];
     }
     return self;
@@ -67,14 +73,14 @@
 
 @end
 
-void macrdp_show_permission_panel(bool screenCapture) {
+void macrdp_show_permission_panel(bool screenCapture, bool chinese) {
     static NSPanel *panel;
     [panel close];
     if (![NSBundle.mainBundle.bundleURL.pathExtension isEqualToString:@"app"]) return;
     if (screenCapture ? CGPreflightScreenCaptureAccess() : AXIsProcessTrusted()) return;
 
     if (!panel) {
-        NSRect frame = NSMakeRect(0, 0, 240, 68);
+        NSRect frame = NSMakeRect(0, 0, 288, 68);
         panel = [[NSPanel alloc] initWithContentRect:frame
             styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskNonactivatingPanel
             backing:NSBackingStoreBuffered defer:NO];
@@ -87,7 +93,9 @@ void macrdp_show_permission_panel(bool screenCapture) {
     }
     MacrdpPermissionView *view = (MacrdpPermissionView *)panel.contentView;
     panel.delegate = view;
-    panel.title = screenCapture ? @"屏幕录制" : @"辅助功能";
+    view.hint.stringValue = chinese ? @"拖入权限列表，再打开开关" : @"Drag into the list, then turn it on";
+    panel.title = screenCapture ? (chinese ? @"屏幕录制" : @"Screen Recording")
+                                : (chinese ? @"辅助功能" : @"Accessibility");
     NSScreen *screen = NSScreen.mainScreen;
     for (NSScreen *candidate in NSScreen.screens) {
         if (NSMouseInRect(NSEvent.mouseLocation, candidate.frame, NO)) {

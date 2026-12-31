@@ -1,3 +1,4 @@
+import { useMessages } from "@/i18n";
 import { useEffect, useRef, useState } from "react";
 import { AlertDialog } from "@base-ui/react/alert-dialog";
 import { LogicalSize } from "@tauri-apps/api/dpi";
@@ -32,13 +33,14 @@ const statusDotColor: Record<string, string> = {
   error: "bg-destructive",
 };
 
-const transitionLabels: Record<string, string> = {
-  starting: "启动中...",
-  stopping: "停止中...",
-  restarting: "重启中...",
-};
-
 function Popover() {
+  const t = useMessages();
+  const transitionLabels: Record<string, string> = {
+    starting: t.starting,
+    stopping: t.stopping,
+    restarting: t.restarting,
+  };
+
   const { status, startServer, stopServer, restartServer } = useServerStatus();
   const [temporaryPassword, setTemporaryPassword] = useState(false);
   const { metrics, stale, frameAckMs } = useMetrics();
@@ -76,11 +78,11 @@ function Popover() {
   const transition = transitionLabels[status.state];
   const metricItems = [
     { label: "FPS", value: metricsAvailable ? metrics.fps.toFixed(0) : "--" },
-    { label: "码率 (Mbps)", value: metricsAvailable ? (metrics.bitrate_kbps / 1000).toFixed(2) : "--" },
-    { label: "画面确认 (ms)", value: frameAckMs?.toFixed(1) ?? "--" },
-    { label: "编码 (ms)", value: metricsAvailable ? metrics.avg_encode_ms?.toFixed(1) ?? "--" : "--" },
-    { label: metricsAvailable ? (metrics.udp_graphics ? "UDP 往返 (ms)" : "TCP 往返 (ms)") : "网络往返 (ms)", value: metricsAvailable ? metrics.net_ms?.toFixed(1) ?? "--" : "--" },
-    { label: "流量", value: metricsAvailable ? formatBytes(metrics.bytes_sent) : "--" },
+    { label: t.bitrateUnit, value: metricsAvailable ? (metrics.bitrate_kbps / 1000).toFixed(2) : "--" },
+    { label: t.frameAckUnit, value: frameAckMs?.toFixed(1) ?? "--" },
+    { label: t.encodingUnit, value: metricsAvailable ? metrics.avg_encode_ms?.toFixed(1) ?? "--" : "--" },
+    { label: metricsAvailable ? (metrics.udp_graphics ? t.udpRttUnit : t.tcpRttUnit) : t.rttUnit, value: metricsAvailable ? metrics.net_ms?.toFixed(1) ?? "--" : "--" },
+    { label: t.traffic, value: metricsAvailable ? formatBytes(metrics.bytes_sent) : "--" },
   ];
 
   const handleToggle = async () => {
@@ -102,7 +104,7 @@ function Popover() {
       await api.quitApp();
     } catch (err) {
       console.error("Failed to quit:", err);
-      setQuitError("退出失败，请重试");
+      setQuitError(t.quitError);
     } finally {
       setQuitting(false);
     }
@@ -150,13 +152,13 @@ function Popover() {
               variant="ghost"
               size="icon-xs"
               onClick={handleShowMain}
-              title="设置"
+              title={t.settings}
             >
               <Settings className="h-3.5 w-3.5" />
             </Button>
             <AlertDialog.Root onOpenChange={() => setQuitError(null)}>
               <AlertDialog.Trigger
-                render={<Button variant="destructive" size="icon-xs" title="退出" aria-label="退出" />}
+                render={<Button variant="destructive" size="icon-xs" title={t.quit} aria-label={t.quit} />}
               >
                 <LogOut className="h-3.5 w-3.5" />
               </AlertDialog.Trigger>
@@ -164,20 +166,20 @@ function Popover() {
                 <AlertDialog.Backdrop className="fixed inset-0 z-50 bg-black/25" />
                 <AlertDialog.Popup className="fixed left-1/2 top-1/2 z-50 w-[calc(100%-2rem)] -translate-x-1/2 -translate-y-1/2 rounded-lg border border-border bg-card p-4 shadow-lg">
                   <AlertDialog.Title className="text-sm font-semibold">
-                    确定退出 macrdp？
+                    {t.quitTitle}
                   </AlertDialog.Title>
                   <AlertDialog.Description className="mt-2 text-xs text-muted-foreground">
-                    退出将停止服务并断开当前连接。
+                    {t.quitNote}
                   </AlertDialog.Description>
                   {quitError && (
                     <p role="alert" className="mt-2 text-xs text-destructive">{quitError}</p>
                   )}
                   <div className="mt-4 flex justify-end gap-2">
                     <AlertDialog.Close render={<Button variant="outline" size="sm" disabled={quitting} />}>
-                      取消
+                      {t.cancel}
                     </AlertDialog.Close>
                     <Button variant="destructive" size="sm" disabled={quitting} onClick={handleQuit}>
-                      {quitting ? "正在退出…" : "退出"}
+                      {quitting ? t.quitting : t.quit}
                     </Button>
                   </div>
                 </AlertDialog.Popup>
@@ -208,11 +210,11 @@ function Popover() {
         {/* Connection list */}
         <div>
           <div className="mb-1.5 text-xs text-muted-foreground">
-            连接 ({connections.length})
+            {t.connectionCount(connections.length)}
           </div>
           {connections.length === 0 ? (
             <div className="text-center text-xs text-muted-foreground py-2">
-              暂无连接
+              {t.noConnections}
             </div>
           ) : (
             <div className="space-y-1">
@@ -247,7 +249,7 @@ function Popover() {
                   onClick={handleShowMain}
                   className="w-full text-center text-xs text-primary hover:underline py-0.5"
                 >
-                  +{extraCount} 更多
+                  {t.more(extraCount)}
                 </button>
               )}
             </div>
@@ -266,11 +268,11 @@ function Popover() {
             className="w-full disabled:bg-muted disabled:text-muted-foreground"
           >
             {transition ? (
-              <><Loader2 className="h-3 w-3 animate-spin" /> {transition}</>
+              <><Loader2 className="h-3 w-3 shrink-0 animate-spin" /><span className="truncate">{transition}</span></>
             ) : status.running ? (
-              <><Square className="h-3 w-3" /> 停止</>
+              <><Square className="h-3 w-3" /> {t.stop}</>
             ) : (
-              <><Play className="h-3 w-3" /> 启动</>
+              <><Play className="h-3 w-3" /> {t.start}</>
             )}
           </Button>
           <Button
@@ -279,7 +281,7 @@ function Popover() {
             className="w-full"
           >
             <Monitor className="h-3 w-3" />
-            主窗口
+            {t.mainWindow}
           </Button>
           <Button
             variant="outline"
@@ -288,7 +290,7 @@ function Popover() {
             className="w-full"
           >
             <FileText className="h-3 w-3" />
-            日志
+            {t.logs}
           </Button>
         </div>
       </div>

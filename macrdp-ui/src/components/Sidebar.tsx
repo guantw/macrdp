@@ -1,3 +1,4 @@
+import { useMessages } from "@/i18n";
 import { Link, useLocation } from "react-router-dom";
 import {
   Monitor,
@@ -11,29 +12,30 @@ import {
 import type { PermissionStatus } from "../lib/types";
 import ThemeToggle from "./ThemeToggle";
 
-const navGroups = [
-  {
-    label: "服务",
-    items: [{ path: "/", icon: Monitor, label: "控制台" }],
-  },
-  {
-    label: "配置",
-    items: [
-      { path: "/settings", icon: Settings, label: "设置" },
-      { path: "/keyboard", icon: Keyboard, label: "按键映射" },
-      { path: "/permissions", icon: Shield, label: "权限" },
-    ],
-  },
-  {
-    label: "诊断",
-    items: [
-      { path: "/logs", icon: FileText, label: "日志" },
-      { path: "/statistics", icon: Activity, label: "统计" },
-    ],
-  },
-];
-
 function Sidebar({ permissions }: { permissions?: PermissionStatus | null }) {
+  const t = useMessages();
+  const navGroups = [
+    {
+      label: t.service,
+      items: [{ path: "/", icon: Monitor, label: t.dashboard }],
+    },
+    {
+      label: t.configuration,
+      items: [
+        { path: "/settings", icon: Settings, label: t.settings },
+        { path: "/keyboard", icon: Keyboard, label: t.keyMappings },
+        { path: "/permissions", icon: Shield, label: t.permissions },
+      ],
+    },
+    {
+      label: t.diagnostics,
+      items: [
+        { path: "/logs", icon: FileText, label: t.logs },
+        { path: "/statistics", icon: Activity, label: t.statistics },
+      ],
+    },
+  ];
+
   const location = useLocation();
 
   const hasPermissionIssue =
@@ -102,7 +104,7 @@ function Sidebar({ permissions }: { permissions?: PermissionStatus | null }) {
           }`}
         >
           <Info size={16} />
-          <span>关于</span>
+          <span>{t.about}</span>
         </Link>
         <div className="mt-2 flex items-center">
           <ThemeToggle />

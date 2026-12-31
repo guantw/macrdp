@@ -4,6 +4,27 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Language {
+    System,
+    En,
+    Zh,
+}
+
+impl Language {
+    pub fn resolved(self) -> &'static str {
+        extern "C" {
+            fn macrdp_prefers_chinese() -> bool;
+        }
+        match self {
+            Self::Zh => "zh",
+            Self::System if unsafe { macrdp_prefers_chinese() } => "zh",
+            _ => "en",
+        }
+    }
+}
+
 /// UI-specific configuration. All fields have sensible defaults so
 /// `UiConfig::default()` is always usable.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -36,6 +57,7 @@ pub struct UiConfig {
     // ── Application ─────────────────────────────────────────
     pub log_level: String,
     pub theme: String,
+    pub language: Language,
     pub silent_start: bool,
     pub start_server_on_launch: bool,
     pub keyboard_mappings: macrdp_core::KeyboardMappings,
@@ -62,6 +84,7 @@ impl Default for UiConfig {
             show_cursor: false,
             log_level: "warn".to_string(),
             theme: "system".to_string(),
+            language: Language::System,
             silent_start: false,
             start_server_on_launch: false,
             keyboard_mappings: macrdp_core::KeyboardMappings::default(),
@@ -219,6 +242,9 @@ impl UiConfig {
                     .ok_or("log_level must be a string")?
                     .to_string();
             }
+            "language" => {
+                self.language = Language::deserialize(value).map_err(|e| e.to_string())?;
+            }
             "theme" => {
                 self.theme = value
                     .as_str()
@@ -289,6 +315,17 @@ mod tests {
         assert!(config.set_field("transport", &json!("prefer_udp")).unwrap());
         let restored: UiConfig = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
         assert_eq!(restored.to_server_config().transport, TransportMode::PreferUdp);
+    }
+
+    #[test]
+    fn existing_configs_follow_the_system_until_a_language_is_saved() {
+        let mut config: UiConfig = toml::from_str("port = 13389").unwrap();
+        assert_eq!(config.language, Language::System);
+        for language in ["zh", "en", "system"] {
+            assert!(!config.set_field("language", &json!(language)).unwrap());
+            config = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+            assert_eq!(serde_json::to_value(config.language).unwrap(), language);
+        }
     }
 
     #[test]

@@ -1,3 +1,4 @@
+import { useMessages } from "@/i18n";
 import { useState, useRef, useEffect, useMemo } from "react";
 import { useLogs } from "../hooks/useLogs";
 import LogEntryRow from "../components/LogEntry";
@@ -6,15 +7,16 @@ import type { LogEntry } from "../lib/types";
 
 type LevelFilter = "all" | LogEntry["level"];
 
-const LEVEL_FILTERS: { key: LevelFilter; label: string }[] = [
-  { key: "all", label: "全部" },
-  { key: "error", label: "Error" },
-  { key: "warn", label: "Warn" },
-  { key: "info", label: "Info" },
-  { key: "debug", label: "Debug" },
-];
-
 function Logs() {
+  const t = useMessages();
+  const LEVEL_FILTERS: { key: LevelFilter; label: string }[] = [
+    { key: "all", label: t.all },
+    { key: "error", label: t.error },
+    { key: "warn", label: t.warn },
+    { key: "info", label: t.info },
+    { key: "debug", label: t.debug },
+  ];
+
   const { logs, autoScroll, setAutoScroll, clearLogs } = useLogs();
   const [levelFilter, setLevelFilter] = useState<LevelFilter>("all");
   const [keyword, setKeyword] = useState("");
@@ -52,17 +54,17 @@ function Logs() {
     <div className="flex flex-col gap-3 p-4 h-full">
       {/* Header row */}
       <div className="flex items-center justify-between">
-        <h1 className="text-base font-semibold text-text">日志</h1>
+        <h1 className="text-base font-semibold text-text">{t.logs}</h1>
         <span className="flex items-center gap-1.5 text-[11px]">
           {autoScroll ? (
             <>
               <span className="text-green">●</span>
-              <span className="text-text-muted">实时</span>
+              <span className="text-text-muted">{t.live}</span>
             </>
           ) : (
             <>
               <span className="text-text-muted">⏸</span>
-              <span className="text-text-muted">已暂停</span>
+              <span className="text-text-muted">{t.paused}</span>
             </>
           )}
         </span>
@@ -89,7 +91,7 @@ function Logs() {
         {/* Search input */}
         <input
           type="text"
-          placeholder="搜索日志..."
+          placeholder={t.searchLogs}
           value={keyword}
           onChange={(e) => setKeyword(e.target.value)}
           className="flex-1 bg-card border border-border rounded-[5px] text-xs px-2.5 py-1 text-text placeholder:text-text-muted outline-none focus:border-accent/50"
@@ -105,7 +107,7 @@ function Logs() {
       >
         {filteredLogs.length === 0 ? (
           <EmptyState
-            message={hasKeyword ? "未找到匹配的日志" : "暂无日志记录"}
+            message={hasKeyword ? t.noLogsFound : t.noLogs}
           />
         ) : (
           filteredLogs.map((log, i) => (

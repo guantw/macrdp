@@ -70,7 +70,10 @@ export interface TrafficStats {
   duration_secs: number;
 }
 
+export type Locale = "en" | "zh";
+
 export interface UiConfig {
+  language: "system" | Locale;
   port: number;
   transport: "auto" | "tcp" | "prefer_udp";
   frame_rate: number;

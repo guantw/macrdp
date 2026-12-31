@@ -1,9 +1,11 @@
+import { useMessages } from "@/i18n";
 import { useEffect, useRef, useState } from "react";
 import { api } from "../lib/ipc";
 import type { DisplayState, DisplayTarget } from "../lib/types";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "./ui/select";
 
 export function DisplaySelector() {
+  const t = useMessages();
   const [state, setState] = useState<DisplayState | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -38,21 +40,21 @@ export function DisplaySelector() {
   const selectedUuid = state?.target.mode === "display" ? state.target.uuid : null;
   const disconnected = selectedUuid !== null && !state?.displays.some((d) => d.uuid === selectedUuid);
   const items: { value: string; label: string; title?: string }[] = [
-    { value: "primary", label: "跟随主屏" },
-    { value: "all", label: "全部屏幕" },
+    { value: "primary", label: t.primary },
+    { value: "all", label: t.allDisplays },
     ...(state?.displays.map((display, index) => ({
       value: display.uuid,
-      label: `屏幕 ${index + 1}${display.primary ? "（主屏）" : ""}`,
+      label: t.displayName(index + 1, display.primary),
       title: `${display.width} × ${display.height}`,
     })) ?? []),
-    ...(disconnected ? [{ value: selectedUuid, label: "已断开的屏幕" }] : []),
+    ...(disconnected ? [{ value: selectedUuid, label: t.disconnectedDisplay }] : []),
   ];
   return (
     <div className="space-y-1.5">
       <div className="flex items-center justify-between gap-2 text-xs">
-        <span>远程画面</span>
+        <span className="shrink-0">{t.remoteDisplay}</span>
         <Select items={items} value={value} onValueChange={select} disabled={!state || saving}>
-          <SelectTrigger className="h-7 w-[180px] text-xs" aria-label="远程显示器"><SelectValue /></SelectTrigger>
+          <SelectTrigger className="h-7 w-[180px] text-xs" aria-label={t.displayLabel}><SelectValue /></SelectTrigger>
           <SelectContent>
             {items.map((item) => (
               <SelectItem key={item.value} value={item.value}

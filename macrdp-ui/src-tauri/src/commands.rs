@@ -65,8 +65,13 @@ pub async fn restart_server(
     // Keep the entire handoff inside one command. Losing the remote session
     // must never leave a second start command for the client to issue.
     let mut guard = state.server_handle.lock().await;
-    let old = guard.as_ref().filter(|handle| handle.status().running)
-        .ok_or("RDP 服务未运行")?;
+    let Some(old) = guard.as_ref().filter(|handle| handle.status().running) else {
+        return Err(if state.ui_config.lock().await.language.resolved() == "zh" {
+            "RDP 服务未运行"
+        } else {
+            "The RDP service is not running"
+        }.into());
+    };
     let config = state.ui_config.lock().await.to_server_config();
     let restarting = ServerStatus { state: "restarting".into(), ..old.status() };
     *state.status.lock().unwrap() = restarting.clone();
@@ -180,6 +185,11 @@ pub fn get_permissions() -> Result<serde_json::Value, String> {
 }
 
 #[tauri::command]
+pub async fn get_language(state: State<'_, Arc<AppState>>) -> Result<&'static str, String> {
+    Ok(state.ui_config.lock().await.language.resolved())
+}
+
+#[tauri::command]
 pub async fn get_config(
     state: State<'_, Arc<AppState>>,
 ) -> Result<serde_json::Value, String> {
@@ -252,6 +262,9 @@ pub async fn set_config(
         let previous_port = config.port;
         updated.save()?;
         *config = updated;
+        if key == "language" {
+            let _ = app.emit("language-changed", config.language.resolved());
+        }
         (restart, previous_port)
     };
 
@@ -362,7 +375,8 @@ pub fn show_main_window(app: tauri::AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 pub async fn open_system_preferences(app: tauri::AppHandle, pane: String) -> Result<(), String> {
-    crate::permissions::open_system_preferences(&app, &pane)
+    let language = app.state::<Arc<AppState>>().ui_config.lock().await.language;
+    crate::permissions::open_system_preferences(&app, &pane, language.resolved() == "zh")
 }
 
 #[tauri::command]

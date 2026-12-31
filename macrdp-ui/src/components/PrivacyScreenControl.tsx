@@ -1,9 +1,11 @@
+import { useMessages } from "@/i18n";
 import { useEffect, useRef, useState } from "react";
 import { api } from "../lib/ipc";
 import type { PrivacyScreenState } from "../lib/types";
 import { Switch } from "./ui/switch";
 
 export function PrivacyScreenControl() {
+  const t = useMessages();
   const [state, setState] = useState<PrivacyScreenState | null>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -42,8 +44,8 @@ export function PrivacyScreenControl() {
   return (
     <div className="space-y-1.5">
       <div className="flex items-center justify-between gap-2 text-xs">
-        <span>隐私屏</span>
-        <Switch aria-label="隐私屏" checked={state?.enabled ?? false}
+        <span>{t.privacy}</span>
+        <Switch aria-label={t.privacy} checked={state?.enabled ?? false}
           disabled={!state || saving} onCheckedChange={toggle} />
       </div>
       {(error || state?.error) && <p role="alert" className="text-xs text-destructive">{error || state?.error}</p>}
