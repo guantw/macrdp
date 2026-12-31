@@ -9,9 +9,11 @@
 
 **Control your Mac with Windows Remote Desktop Connection.** MacRDP is a native RDP server for macOS that lets you access the current desktop from an RDP client. Closing the main window leaves the service running. Manage connections from the menu bar.
 
+> **Maintenance status (LTS)**: Starting with `v1.2.0`, MacRDP enters long-term maintenance mode, focusing on bug fixes and compatibility with newer macOS releases with no major new features currently planned. Planned core functionality is complete; while staying compatible with standard RDP clients such as Windows `mstsc`, further improvements are constrained by the standard RDP protocol and macOS capture APIs. MacRDP is best suited for native RDP clients on LAN or low-loss networks.
+
 <p align="center">
-  <img src="docs/images/dashboard.png" width="76%" alt="Dashboard with service status, bitrate and encoding charts, frame rate and active connections">
-  <img src="docs/images/menu-bar.png" width="23%" alt="Menu bar panel with session metrics, display selection, privacy screen and service controls">
+  <img src="docs/images/dashboard-en.png" width="76%" alt="Dashboard with service status, bitrate and encoding charts, frame rate and active connections">
+  <img src="docs/images/menu-bar-en.png" width="23%" alt="Menu bar panel with session metrics, display selection, privacy screen and service controls">
 </p>
 
 *Dashboard and menu bar panel. The screenshots use sample connection details and performance data.*
@@ -23,7 +25,7 @@
 - **Displays and privacy** — Switch displays, view the entire desktop or black out local displays during a session.
 - **Input and clipboard** — Remap keys and shortcuts. Copy text, screenshots and files in both directions.
 - **Audio** — Listen to Mac audio on the client and use the client's microphone for dictation or calls on the Mac.
-- **Service controls** — Launch at login, start silently, restart the service remotely or lock the screen on disconnect. See network quality and frame rate in the menu bar, and connections and traffic on the dashboard.
+- **Service controls** — English and Chinese UI (follows system language by default), launch at login, start silently, restart the service remotely or lock the screen on disconnect. See network quality and frame rate in the menu bar, and connections and traffic on the dashboard.
 - **Authentication** — NLA/CredSSP authentication and automatic TLS certificate generation on first use.
 
 ## Download and install
@@ -33,14 +35,14 @@ The DMG supports **Apple Silicon Macs (M series) running macOS 14 Sonoma or late
 1. Download `macrdp-<version>-arm64.dmg` and `SHA256SUMS` from the same stable [GitHub release](https://github.com/guantw/macrdp/releases). Run `shasum -a 256 -c SHA256SUMS` in the folder containing both files and check for `OK`. If no DMG is available, you can [build from source](#build-from-source).
 2. Open the DMG, drag `macrdp.app` to Applications and open it from there.
 3. The app is ad hoc signed and has not been notarized by Apple. If macOS cannot verify the developer, check the source and checksum first. If you trust the download, follow [Apple’s instructions](https://support.apple.com/en-us/102445) to select **Open Anyway** under System Settings → Privacy & Security.
-4. Open Permissions (权限) in MacRDP. Grant **Screen Recording** to share the desktop and **Accessibility** to control the keyboard and mouse. Quit and reopen the app if macOS prompts you.
+4. Open Permissions in MacRDP. Grant **Screen Recording** to share the desktop and **Accessibility** to control the keyboard and mouse. Quit and reopen the app if macOS prompts you.
 
 > **Make sure you have local access to the Mac before upgrading.** Replacing the app may invalidate its permissions and interrupt remote video or input. See [Troubleshooting](#troubleshooting).
 
 ## Quick start
 
-1. **Set the credentials on the Mac.** In Settings → Security (设置 → 安全), check the username (`macrdp` by default) and choose a strong, dedicated password. MacRDP credentials are independent of your macOS account.
-2. **Start the service.** On the Dashboard (控制台), click Start (启动). Check for Running (运行中) and the listening port (`3389` by default). Find the Mac’s current IP address in its network settings.
+1. **Set the credentials on the Mac.** In Settings → Security, check the username (`macrdp` by default) and choose a strong, dedicated password. MacRDP credentials are independent of your macOS account.
+2. **Start the service.** On the Dashboard, click Start. Check for Running and the listening port (`3389` by default). Find the Mac’s current IP address in its network settings.
 3. **Connect from Windows.** Press `Win + R`, enter `mstsc` and press Enter. In **Computer**, enter the Mac’s address, for example `192.168.1.20:3389`. Click **Connect** and enter the credentials from step 1.
 
 For the first connection, try both computers on the same local network. Other RDP clients use the same address and credentials.
@@ -49,17 +51,17 @@ For the first connection, try both computers on the same local network. Other RD
 
 ### Graphics transport and network status
 
-Open **Settings → Network → Graphics transport** (设置 → 网络 → 画面传输). Leave **Auto** selected for most connections. Changing modes requires an RDP service restart, which disconnects the current session.
+Open **Settings → Network → Graphics transport**. Leave **Auto** selected for most connections. Changing modes requires an RDP service restart, which disconnects the current session.
 
 | Mode | When to use it |
 | --- | --- |
-| Auto (自动选择) | Start on TCP and switch graphics to reliable UDP when the client and path measurements support it. |
-| TCP only (仅 TCP) | Use a TCP-only forwarder or troubleshoot UDP connectivity. |
-| Prefer UDP (优先 UDP) | Try UDP first for graphics on a compatible connection. TCP remains available if UDP setup fails. |
+| Auto | Start on TCP and switch graphics to reliable UDP when the client and path measurements support it. |
+| TCP only | Use a TCP-only forwarder or troubleshoot UDP connectivity. |
+| Prefer UDP | Try UDP first for graphics on a compatible connection. TCP remains available if UDP setup fails. |
 
 Port forwarding requires TCP. To use UDP, your forwarder must also carry UDP on the same port number. Audio stays on TCP. If an active UDP path fails, the client needs to reconnect to resume graphics over TCP. Reconnect manually if your client does not retry automatically.
 
-Click the menu bar signal icon and expand the network row for details. **Video bitrate** tracks screen activity and can be very low on a quiet desktop. **Available video bandwidth** is an estimate. “上次” marks an earlier measurement from the same session.
+Click the menu bar signal icon and expand the network row for details. **Current bitrate** tracks screen activity and can be very low on a quiet desktop. **Available bandwidth** is an estimate. “Last estimate” marks an earlier measurement from the same session.
 
 ### Windows Remote Desktop settings
 
@@ -89,7 +91,7 @@ See [Microsoft’s RDP property reference](https://learn.microsoft.com/en-us/azu
 | Alt | Command ⌘ | `Alt + C` to copy, `Alt + V` to paste |
 | Win (shown as Meta) | Option ⌥ | `Win + ←` to move the cursor one word to the left |
 
-In Keyboard Mappings (按键映射), record the source (原按键) and destination (映射为) or use the key picker (选择按键) to find special keys. For example, map `Ctrl + C` to `Command + C` to copy the way you do on Windows.
+In Key mappings, record the source and destination or click Choose key to find special keys. For example, map `Ctrl + C` to `Command + C` to copy the way you do on Windows.
 
 Release the keys to finish recording or press Esc to cancel. Saved mappings apply immediately to the current connection. Shortcuts match the original client modifiers exactly and take priority over single-key rules. Unmatched keys keep their default mappings.
 
@@ -107,7 +109,7 @@ With clipboard redirection enabled, copy and paste text and images in either dir
 
 ### Multiple displays
 
-In Settings → Display (设置 → 显示) or the menu bar panel, use Remote Display (远程画面) to follow the primary display, choose a specific display or view all displays. The selection applies immediately and is saved. If a selected display disconnects, MacRDP falls back to the primary display until it returns.
+In Settings → Display or the menu bar panel, use Remote display to follow the primary display, choose a specific display or view all displays. The selection applies immediately and is saved. If a selected display disconnects, MacRDP falls back to the primary display until it returns.
 
 - Use `Ctrl + Alt + Shift + 1…9` to select a display by list position or `Ctrl + Alt + Shift + 0` to see all displays. These shortcuts use the original client keys and leave the saved selection unchanged.
 - All displays share one remote canvas arranged as on the Mac. Switching keeps the negotiated canvas size, so the image may have black bars.
@@ -115,17 +117,18 @@ In Settings → Display (设置 → 显示) or the menu bar panel, use Remote Di
 
 ### Privacy screen
 
-Turn on Privacy Screen (隐私屏) under Settings → Display or in the menu bar panel. After authentication, the local displays go black while the remote desktop remains visible. Turning the switch off, disconnecting, stopping the service or quitting the app removes the covers.
+Turn on Privacy screen under Settings → Display or in the menu bar panel. After authentication, the local displays go black while the remote desktop remains visible. Turning the switch off, disconnecting, stopping the service or quitting the app removes the covers.
 
 Privacy Screen is off by default. Local input remains active. The covers may not hide the lock screen, secure interfaces or permission prompts. Recording indicators may remain visible. If capture can no longer exclude the covers, MacRDP ends the connection and removes them.
 
 ### Everyday controls
 
-- **Connect after login.** In Settings → General (设置 → 通用), enable both launch at login and start RDP service on launch. Silent Start (静默启动) controls only whether the main window opens.
+- **Change the language.** MacRDP follows the macOS language by default. Select English or Simplified Chinese in Settings → General → Language. The change applies immediately and keeps your RDP session connected.
+- **Connect after login.** In Settings → General, enable both launch at login and start RDP service on launch. Silent start controls only whether the main window opens.
 - **Restart the service.** Click Restart on the dashboard or in the menu bar panel. The session ends and you can reconnect once the service starts. If the password is blank, restarting generates a new temporary password. Set a persistent password before restarting remotely.
 - **On disconnect.** Under Settings → Security, keep the current state, restore the previous state, turn off the displays, lock the screen or both lock and turn off the displays.
 - **Monitor performance.** During a session the menu bar shows network quality followed by the actual frame rate. Four green bars mean good, two yellow bars mean fair and one red bar means poor. Open the panel for frame acknowledgment time, bitrate, encoding time, network round-trip time and traffic.
-- **Check for updates.** In About (关于), click Check for Updates (检查更新). If a newer release is available, follow the link to GitHub to download it.
+- **Check for updates.** In About, click Check for updates. If a newer release is available, follow the link to GitHub to download it.
 
 ## Troubleshooting
 
@@ -133,7 +136,7 @@ Privacy Screen is off by default. Local input remains active. The covers may not
 
 Work locally on the Mac. Check Screen Recording for missing video and Accessibility for keyboard or mouse issues. macOS may still list a previous copy of the app.
 
-1. Reopen the app first if prompted. If permission is still missing, click Open System Settings (打开系统设置) for the affected item in MacRDP → Permissions.
+1. Reopen the app first if prompted. If permission is still missing, click Open System Settings for the affected item in MacRDP → Permissions.
 2. If the switch is on but access still fails, select the old `macrdp` entry and click **−**. Drag the running app from the floating panel into the list or add it with **+**.
 3. Turn on the switch. MacRDP checks for access automatically.
 
