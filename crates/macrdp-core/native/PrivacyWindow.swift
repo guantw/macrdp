@@ -5,7 +5,10 @@ final class PrivacyPanel: NSPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
 
-    init(frame: NSRect, color: NSColor = .black, level: NSWindow.Level = .screenSaver, transparent: Bool = false) {
+    // Input method panels can sit above the screen saver, just below the cursor.
+    init(frame: NSRect, color: NSColor = .black,
+         level: NSWindow.Level = .init(rawValue: Int(CGWindowLevelForKey(.maximumWindow))),
+         transparent: Bool = false) {
         super.init(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         isReleasedWhenClosed = false
         hidesOnDeactivate = false

@@ -8,11 +8,11 @@ import ScreenCaptureKit
 @main
 @MainActor
 struct PrivacyScreenProbe {
-    static var windows: [NSPanel] = []
+    static var markers: [PrivacyPanel] = []
+    static var covers: [PrivacyPanel] = []
 
     static func finish(_ code: Int32) -> Never {
-        for window in windows { window.orderOut(nil) }
-        windows.removeAll()
+        for window in markers + covers { window.orderOut(nil) }
         fflush(stdout)
         exit(code)
     }
@@ -55,22 +55,19 @@ struct PrivacyScreenProbe {
         let lifecycle = PrivacyApplicationDelegate { lifecycle in
             Task { @MainActor in
                 do {
-                    var overlayIDs = Set<CGWindowID>()
-                    var coversToShow: [PrivacyPanel] = []
+                    // Some input methods put their candidate panel just below the cursor.
+                    let candidateLevel = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.cursorWindow)) - 1)
                     for screen in screens {
                         // A known green patch proves that excluded capture sees behind the cover.
                         let marker = PrivacyPanel(frame: NSRect(x: screen.frame.midX - 100,
                             y: screen.frame.midY - 100, width: 200, height: 200),
                             color: NSColor(srgbRed: 0, green: 1, blue: 0, alpha: 1),
-                            level: .floating, transparent: checkFocus)
+                            level: candidateLevel, transparent: checkFocus)
                         marker.sharingType = .readOnly
                         marker.orderFrontRegardless()
                         marker.display()
-                        windows.append(marker)
-
-                        let cover = PrivacyPanel(frame: screen.frame, transparent: checkFocus)
-                        windows.append(cover)
-                        coversToShow.append(cover)
+                        markers.append(marker)
+                        covers.append(PrivacyPanel(frame: screen.frame, transparent: checkFocus))
                     }
                     try await Task.sleep(for: .milliseconds(300))
                     if !checkFocus {
@@ -95,26 +92,38 @@ struct PrivacyScreenProbe {
                             }
                         }
                     }
-                    for cover in coversToShow {
+                    for cover in covers {
                         cover.orderFrontRegardless()
                         cover.display()
-                        overlayIDs.insert(CGWindowID(cover.windowNumber))
                     }
+                    // The candidate panel can come to the front after privacy starts.
+                    for marker in markers { marker.orderFrontRegardless() }
                     try await Task.sleep(for: .milliseconds(300))
+                    let listed = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]]
+                    let frontToBack = listed?.compactMap { $0[kCGWindowNumber as String] as? Int } ?? []
+                    for (cover, marker) in zip(covers, markers) {
+                        guard let front = frontToBack.firstIndex(of: cover.windowNumber),
+                              let back = frontToBack.firstIndex(of: marker.windowNumber), front < back else {
+                            print("FAIL: expected the privacy cover above the candidate panel")
+                            finish(1)
+                        }
+                    }
+                    print("covered_candidate_panels=\(markers.count)")
                     var success = true
                     if !checkFocus {
                         // A capture can omit the cover. Check the visible AppKit windows directly.
-                        for (screen, cover) in zip(screens, coversToShow) {
+                        for (screen, cover) in zip(screens, covers) {
                             guard cover.isVisible, cover.frame == screen.frame, cover.isOpaque,
                                   cover.alphaValue == 1, cover.backgroundColor == .black,
-                                  cover.level == .screenSaver, cover.sharingType == .none else {
+                                  cover.sharingType == .none else {
                                 print("FAIL: expected a visible black, screenshot-excluded cover for each display")
                                 finish(1)
                             }
                         }
                         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-                        let covers = content.windows.filter { overlayIDs.contains($0.windowID) }
-                        guard covers.count == overlayIDs.count else {
+                        let overlayIDs = Set(covers.map { CGWindowID($0.windowNumber) })
+                        let excludedWindows = content.windows.filter { overlayIDs.contains($0.windowID) }
+                        guard excludedWindows.count == overlayIDs.count else {
                             print("FAIL: not all covering windows were discoverable by SCK")
                             finish(1)
                         }
@@ -125,7 +134,7 @@ struct PrivacyScreenProbe {
                             config.scalesToFit = true
                             config.showsCursor = false
                             let excluded = try await SCScreenshotManager.captureImage(
-                                contentFilter: SCContentFilter(display: display, excludingWindows: covers), configuration: config)
+                                contentFilter: SCContentFilter(display: display, excludingWindows: excludedWindows), configuration: config)
                             let green = countGreenPixels(excluded)
                             let passed = green >= 60
                             print("display=\(display.displayID) excluded_green=\(green)/64 passed=\(passed)")
@@ -135,7 +144,7 @@ struct PrivacyScreenProbe {
                     let focusUnchanged = foreground == NSWorkspace.shared.frontmostApplication?.processIdentifier
                     print("foreground_unchanged=\(focusUnchanged) probe_became_active=\(lifecycle.becameActive)")
                     if checkFocus {
-                        print("transparent_panels=\(windows.allSatisfy { $0.alphaValue == 0 && $0.ignoresMouseEvents })")
+                        print("transparent_panels=\((markers + covers).allSatisfy { $0.alphaValue == 0 && $0.ignoresMouseEvents })")
                     } else {
                         print("This checks ordinary-desktop exclusion only; it does not prove lock-screen, Spaces, hotplug or remote-input behavior.")
                     }
